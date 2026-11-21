@@ -75,6 +75,12 @@ public enum GuidedGenerationLoop {
     ///   - prefill: Prompt prefill parameters (step size, chunking strategy,
     ///     progress callback). Defaults to a 512-token step with balanced
     ///     chunking.
+    ///   - promptCache: Snapshots of earlier prompts to continue from, and where
+    ///     this one's are kept. When set, a prompt of tokens alone (no media, no
+    ///     mask) starts from the longest snapshot it extends, reads only the rest,
+    ///     and leaves two snapshots: a checkpoint where it parts from an earlier
+    ///     prompt (when the store asks for one) and the whole prompt, taken before
+    ///     the first generated token. Nil reads every prompt in full, as before.
     ///   - emit: Callback for each text delta. Return `false` to stop.
     /// - Returns: Total number of tokens generated (including FF tokens).
     /// - Throws: `GuidedGenerationError.incompleteOutput` if maxTokens is
@@ -99,6 +105,7 @@ public enum GuidedGenerationLoop {
         whitespaceTokenIDs: Set<Int> = [],
         diagnosticLog: Bool = false,
         prefill: PrefillParameters = .init(stepSize: PrefillParameters.defaultStepSize),
+        promptCache: PromptCacheStore? = nil,
         emit: (String) -> Bool
     ) throws -> Int {
         let model = context.model
@@ -109,10 +116,42 @@ public enum GuidedGenerationLoop {
             kvGroupSize: kvGroupSize,
             quantizedKVStart: quantizedKVStart)
         let kvCachePlan = try generationParameters.kvCachePlan()
-        let cacheStorage = try kvCachePlan.validated(
-            KVCacheStorage(
-                try model.newCache(parameters: generationParameters), plan: kvCachePlan))
+
+        // Prompt reuse covers a prompt of tokens alone: a snapshot can't stand for media.
+        let promptTokens: [Int]? =
+            promptCache != nil && input.image == nil && input.video == nil
+                && input.audio == nil && input.text.mask == nil
+            ? input.text.tokens.flattened().asType(.int32).asArray(Int32.self).map(Int.init)
+            : nil
+        let promptPlan = promptTokens.flatMap { promptCache?.plan(for: $0) }
+
+        let cacheStorage: KVCacheStorage
         var modelState: LMOutput.State?
+        var promptStart = 0
+        if let restored = promptPlan?.restored {
+            cacheStorage = try kvCachePlan.validated(restored.storage)
+            modelState = restored.state
+            promptStart = restored.tokens.count
+        } else {
+            cacheStorage = try kvCachePlan.validated(
+                KVCacheStorage(
+                    try model.newCache(parameters: generationParameters), plan: kvCachePlan))
+        }
+        if let promptTokens, let promptCache, let checkpoint = promptPlan?.checkpoint {
+            // Read up to where this prompt parts from an earlier one, and keep that: it's what
+            // the next conversation is likely to share.
+            modelState = try Self.read(
+                LMInput(tokens: input.text.tokens[.ellipsis, promptStart ..< checkpoint]),
+                model: model, storage: cacheStorage, state: modelState, prefill: prefill)
+            promptCache.save(
+                tokens: Array(promptTokens[..<checkpoint]), storage: cacheStorage,
+                state: modelState)
+            promptStart = checkpoint
+        }
+        diagnosticSink?.recordReusedPromptTokens(promptPlan?.reusedTokenCount ?? 0)
+        let promptInput =
+            promptStart == 0
+            ? input : LMInput(tokens: input.text.tokens[.ellipsis, promptStart...])
 
         // Build EOS token set
         let stopTokenIDs = Self.buildStopTokenIDs(
@@ -122,9 +161,9 @@ public enum GuidedGenerationLoop {
 
         // Prefill prompt and get first set of logits
         var logits: MLXArray
-        let inputLength = input.text.cacheSequenceLength
+        let inputLength = promptInput.text.cacheSequenceLength
         switch try model.prepare(
-            input, cache: cacheStorage.cache, state: nil, prefill: prefill)
+            promptInput, cache: cacheStorage.cache, state: modelState, prefill: prefill)
         {
         case .tokens(let tokens):
             let remainingLength = tokens.cacheSequenceLength
@@ -133,7 +172,7 @@ public enum GuidedGenerationLoop {
                 "LanguageModel.prepare returned more tokens than it received")
             cacheStorage.commitProcessedTokens(inputLength - remainingLength)
             let result = model(
-                tokens[text: .newAxis], cache: cacheStorage.cache, state: nil)
+                tokens[text: .newAxis], cache: cacheStorage.cache, state: modelState)
             cacheStorage.commitProcessedTokens(remainingLength)
             modelState = result.state
             logits = result.logits
@@ -145,6 +184,12 @@ public enum GuidedGenerationLoop {
         }
 
         try kvCachePlan.applyAndValidate(to: cacheStorage)
+
+        // The cache now represents exactly the prompt, with no generated token yet: keep it
+        // for the next request, which extends it.
+        if let promptTokens, let promptCache {
+            promptCache.save(tokens: promptTokens, storage: cacheStorage, state: modelState)
+        }
 
         var detokenizer = context.tokenizer.makeStreamingDetokenizer()
         var tokenCount = 0
@@ -496,6 +541,29 @@ public enum GuidedGenerationLoop {
     }
 
     // MARK: - Internal (visible for testing)
+
+    /// Reads `segment` into `storage` without sampling, for a checkpoint mid-prompt, and returns
+    /// the model state that goes with the cache afterwards.
+    static func read(
+        _ segment: LMInput, model: any LanguageModel, storage: KVCacheStorage,
+        state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> LMOutput.State? {
+        let length = segment.text.cacheSequenceLength
+        switch try model.prepare(segment, cache: storage.cache, state: state, prefill: prefill) {
+        case .tokens(let tokens):
+            let remaining = tokens.cacheSequenceLength
+            precondition(
+                remaining <= length, "LanguageModel.prepare returned more tokens than it received")
+            storage.commitProcessedTokens(length - remaining)
+            guard remaining > 0 else { return state }
+            let result = model(tokens[text: .newAxis], cache: storage.cache, state: state)
+            storage.commitProcessedTokens(remaining)
+            return result.state
+        case .logits(let result):
+            storage.commitProcessedTokens(length)
+            return result.state
+        }
+    }
 
     /// Build the set of token ids that terminate generation.
     ///

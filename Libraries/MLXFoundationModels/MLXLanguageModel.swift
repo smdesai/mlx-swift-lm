@@ -217,6 +217,16 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         await cache.constraintTemplateCount(modelID: modelID)
     }
 
+    /// The model's prompt-cache store, shared by its requests and dropped when it's evicted.
+    static func promptCache(modelID: String) async -> PromptCacheStore {
+        await cache.promptCache(modelID: modelID)
+    }
+
+    /// Whether the shared cache holds a prompt-cache store for the model. Internal test seam.
+    static func hasPromptCache(modelID: String) async -> Bool {
+        await cache.hasPromptCache(modelID: modelID)
+    }
+
     /// Evicts every cached model, tokenizer, constraint template, and per-model
     /// tokenizer bias, freeing the GPU memory held by model weights. Subsequent
     /// requests reload from the on-disk cache. Cancels every registered
@@ -313,6 +323,11 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     /// right in its own format, and LFM3 1.7B in the JSON envelope.
     public let requiredToolCallGrammar: RequiredToolCallGrammar
 
+    /// Whether a request continues from a snapshot of an earlier prompt it extends, reading only
+    /// the new tokens, rather than reading its whole prompt. Covers the guided paths (required
+    /// tool calls and typed answers) for prompts of tokens alone; see `PromptCacheStore`.
+    public let reusesPromptCache: Bool
+
     /// Configuration the framework uses to create and cache executors.
     public var executorConfiguration: Executor.Configuration {
         Executor.Configuration(modelID: modelID)
@@ -359,6 +374,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         self.configurationResolver = configurationResolver
         self.prefillStepSize = prefillStepSize
         self.requiredToolCallGrammar = .jsonEnvelope
+        self.reusesPromptCache = true
         self.weightsLocation = weightsLocation
         self.load = { configuration, progress in
             try await load(configuration, progress.download ?? { _ in })
@@ -376,6 +392,10 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     /// `requiredToolCallGrammar` is the syntax a `.required` tool call is
     /// constrained to (``RequiredToolCallGrammar``); the default, the JSON
     /// envelope, is the syntax every model got before the option existed.
+    ///
+    /// `reusesPromptCache` lets a request continue from a snapshot of an earlier
+    /// prompt it extends (an agent's next turn, after a tool's result), reading
+    /// only what's new; on by default. Turn it off to read every prompt in full.
     public init(
         configuration: ModelConfiguration,
         capabilities: [LanguageModelCapabilities.Capability] = [.guidedGeneration],
@@ -383,6 +403,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             DefaultConfigurationResolver(),
         prefillStepSize: Int? = nil,
         requiredToolCallGrammar: RequiredToolCallGrammar = .jsonEnvelope,
+        reusesPromptCache: Bool = true,
         weightsLocation: @Sendable @escaping (String) -> URL,
         progress: LoadProgressHandlers = .init(),
         load: @escaping ProgressContainerLoader
@@ -392,6 +413,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         self.configurationResolver = configurationResolver
         self.prefillStepSize = prefillStepSize
         self.requiredToolCallGrammar = requiredToolCallGrammar
+        self.reusesPromptCache = reusesPromptCache
         self.weightsLocation = weightsLocation
         self.load = load
         self.progress = progress
@@ -807,6 +829,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             let configurationResolver = model.configurationResolver
             let prefillStepSize = model.prefillStepSize
             let requiredToolCallGrammar = model.requiredToolCallGrammar
+            let reusesPromptCache = model.reusesPromptCache
             let labeledAttachments = TranscriptConverter.labeledAttachments(in: request.transcript)
 
             do {
@@ -1075,6 +1098,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                     modelID: modelID,
                                     requestedMaxTokens: requestedMaxTokens,
                                     prefillStepSize: prefillStepSize,
+                                    reusesPromptCache: reusesPromptCache,
                                     entryID: entryID,
                                     context: context,
                                     channel: channel)
@@ -1223,6 +1247,10 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                         var outputBuffer = ""
                         var incomplete = false
                         var generatedTokenCount: Int?
+                        // A prompt continued from a reasoning phase isn't one a snapshot holds.
+                        let promptCache: PromptCacheStore? =
+                            reusesPromptCache && reasoningTokenIDs.isEmpty
+                            ? await MLXLanguageModel.promptCache(modelID: modelID) : nil
                         do {
                             generatedTokenCount = try GuidedGenerationLoop.run(
                                 input: phase2Input,
@@ -1236,7 +1264,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                 whitespaceBias: whitespaceBias,
                                 whitespaceTokenIDs: whitespaceTokenIDs,
                                 prefill: .init(
-                                    stepSize: prefillStepSize ?? PrefillParameters.defaultStepSize)
+                                    stepSize: prefillStepSize ?? PrefillParameters.defaultStepSize),
+                                promptCache: promptCache
                             ) { text in
                                 outputBuffer += text
                                 GuidedGenerationDiagnosticSink.current?.recordEmit()
@@ -1268,7 +1297,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                             await Self.emitUsage(
                                 input: .init(
                                     totalTokenCount: toolAwareInput.text.tokens.size,
-                                    cachedTokenCount: 0),
+                                    cachedTokenCount: promptCache?.lastReusedTokenCount ?? 0),
                                 output: .init(
                                     totalTokenCount: totalOutput,
                                     reasoningTokenCount: Swift.min(reasoningCount, totalOutput)),
@@ -1286,6 +1315,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                             modelID: modelID,
                             requestedMaxTokens: requestedMaxTokens,
                             prefillStepSize: prefillStepSize,
+                            reusesPromptCache: reusesPromptCache,
                             entryID: entryID,
                             context: context,
                             channel: channel)
@@ -1531,10 +1561,13 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             modelID: String,
             requestedMaxTokens: Int?,
             prefillStepSize: Int?,
+            reusesPromptCache: Bool,
             entryID: String,
             context: ModelContext,
             channel: LanguageModelExecutorGenerationChannel
         ) async throws {
+            let promptCache: PromptCacheStore? =
+                reusesPromptCache ? await MLXLanguageModel.promptCache(modelID: modelID) : nil
             let grammarTokenizer = try await MLXLanguageModel.makeGrammarTokenizer(
                 modelID: modelID,
                 tokenizer: context.tokenizer)
@@ -1580,7 +1613,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                     closingBias: bias.closing,
                     whitespaceBias: bias.whitespace,
                     whitespaceTokenIDs: bias.whitespaceTokenIDs,
-                    prefill: .init(stepSize: prefillStepSize ?? PrefillParameters.defaultStepSize)
+                    prefill: .init(stepSize: prefillStepSize ?? PrefillParameters.defaultStepSize),
+                    promptCache: promptCache
                 ) { text in
                     textContinuation.yield(text)
                     GuidedGenerationDiagnosticSink.current?.recordEmit()
@@ -1607,7 +1641,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                 await Self.emitUsage(
                     input: .init(
                         totalTokenCount: input.text.tokens.size,
-                        cachedTokenCount: 0),
+                        cachedTokenCount: promptCache?.lastReusedTokenCount ?? 0),
                     output: .init(
                         totalTokenCount: generatedTokenCount,
                         reasoningTokenCount: 0),

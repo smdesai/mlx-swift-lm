@@ -107,6 +107,78 @@ struct GuidedForwardStateTests {
         }
     }
 
+    /// One generation against `model`, returning the output, the tokens the model was fed, and
+    /// how many prompt tokens a restored snapshot already held.
+    private func generate(
+        _ prompt: [Int32], model: RecordingModel, promptCache: PromptCacheStore?
+    ) throws -> (output: String, forwarded: [Int], reused: Int) {
+        let tokenizer = ByteTokenizer()
+        let vocabulary = (0 ..< 256).map { String(format: "<0x%02X>", $0) }
+        let grammarTokenizer = try GrammarTokenizer(
+            vocab: vocabulary, vocabType: .byteFallback, eosTokenId: 255)
+        let constraint = try GrammarConstraint(
+            tokenizer: grammarTokenizer, grammar: #"root ::= "{\"key\":\"" ("A" | "B") "\"}""#,
+            fastForward: false, hostTokenizer: tokenizer)
+        let context = ModelContext(
+            configuration: ModelConfiguration(id: "recording"), model: model,
+            processor: UnusedProcessor(), tokenizer: tokenizer)
+        model.forwarded = []
+        let sink = GuidedGenerationDiagnosticSink()
+        var output = ""
+        _ = try GuidedGenerationDiagnosticSink.$current.withValue(sink) {
+            try GuidedGenerationLoop.run(
+                input: LMInput(tokens: MLXArray(prompt)), context: context,
+                constraint: constraint, maxTokens: 64, vocabSize: 256, promptCache: promptCache
+            ) {
+                output += $0
+                return true
+            }
+        }
+        return (output, model.forwarded, sink.reusedPromptTokenCount)
+    }
+
+    /// The next request in a conversation extends the last prompt: the model is fed only what's
+    /// new, and writes what it writes from a cold start.
+    @Test
+    func aPromptThatExtendsTheLastOneReadsOnlyTheNewTokens() throws {
+        try Stream.withNewDefaultStream(device: .cpu) {
+            let model = RecordingModel()
+            let store = PromptCacheStore()
+            let cold = try generate([1, 2, 3], model: model, promptCache: nil)
+
+            let first = try generate([1, 2, 3], model: model, promptCache: store)
+            #expect(first.output == cold.output)
+            #expect(first.forwarded == [1, 2, 3] + first.output.utf8.map(Int.init))
+            #expect(first.reused == 0)
+
+            let second = try generate([1, 2, 3, 4, 5], model: model, promptCache: store)
+            #expect(second.output == cold.output)
+            #expect(second.forwarded == [4, 5] + second.output.utf8.map(Int.init))
+            #expect(second.reused == 3)
+        }
+    }
+
+    /// Where a prompt parts from an earlier one, a checkpoint keeps what they share, and a third
+    /// prompt that shares it reads only past it.
+    @Test
+    func aCheckpointCarriesTheSharedStartToTheNextConversation() throws {
+        try Stream.withNewDefaultStream(device: .cpu) {
+            let model = RecordingModel()
+            let store = PromptCacheStore(minimumCheckpointGain: 2)
+            _ = try generate([1, 2, 3, 4, 9], model: model, promptCache: store)
+
+            let second = try generate([1, 2, 3, 4, 7, 8], model: model, promptCache: store)
+            #expect(second.forwarded == [1, 2, 3, 4, 7, 8] + second.output.utf8.map(Int.init))
+            #expect(second.reused == 0)
+            #expect(store.snapshotTokens.contains([1, 2, 3, 4]))
+
+            let third = try generate([1, 2, 3, 4, 5, 6], model: model, promptCache: store)
+            #expect(third.forwarded == [5, 6] + third.output.utf8.map(Int.init))
+            #expect(third.reused == 4)
+            #expect(third.output == second.output)
+        }
+    }
+
     /// Where the grammar allows free text (before a `triggered_tags` trigger) its mask excludes
     /// nothing, so the loop's own end-of-sequence check doesn't run, and the grammar accepts the
     /// stop token as the end. The stop token ends the output; it isn't part of it.

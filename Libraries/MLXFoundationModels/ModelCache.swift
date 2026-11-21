@@ -65,6 +65,10 @@ actor ModelCache {
     /// Cached per-model logit biases (closing + whitespace). Pure functions of
     /// the tokenizer, so computed once per model and reused across requests.
     private var tokenizerBiases: [String: TokenizerBias] = [:]
+    /// Per-model snapshots of prompts the model has read, so a request that
+    /// extends one reads only what's new. They hold the model's own arrays, so
+    /// they go when the model does.
+    private var promptCaches: [String: PromptCacheStore] = [:]
     /// Most recent load error per model. Cleared on a subsequent successful
     /// load. Surfaced through `MLXLanguageModel.availability` so callers can
     /// distinguish "never tried" from "tried and failed".
@@ -267,6 +271,7 @@ actor ModelCache {
         grammarTokenizers.removeAll()
         constraintTemplates.removeAll()
         tokenizerBiases.removeAll()
+        promptCaches.removeAll()
         lastErrors.removeAll()
     }
 
@@ -289,7 +294,25 @@ actor ModelCache {
             !$0.key.hasPrefix("\(modelID):")
         }
         tokenizerBiases.removeValue(forKey: modelID)
+        promptCaches.removeValue(forKey: modelID)
         lastErrors.removeValue(forKey: modelID)
+    }
+
+    /// The model's prompt-cache store, created the first time it's asked for.
+    ///
+    /// One store per model: every request the adapter sends uses the same cache
+    /// configuration (the default), so a snapshot always fits the next request's
+    /// cache.
+    func promptCache(modelID: String) -> PromptCacheStore {
+        if let store = promptCaches[modelID] { return store }
+        let store = PromptCacheStore()
+        promptCaches[modelID] = store
+        return store
+    }
+
+    /// Whether the model has a prompt-cache store. Test seam.
+    func hasPromptCache(modelID: String) -> Bool {
+        promptCaches[modelID] != nil
     }
 }
 
