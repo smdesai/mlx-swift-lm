@@ -185,7 +185,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         await cache.makeTokenizerBias(modelID: modelID, tokenizer: tokenizer)
     }
 
-    /// Gets a constraint by cloning a cached compiled template (or compiling one first).
+    /// Gets a fresh constraint on a cached compiled grammar, compiling it the first time.
     static func makeConstraint(
         modelID: String,
         kind: ConstraintKind,
@@ -209,6 +209,12 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     /// `warmUp()` pre-created the tokenizer.
     static func hasCachedGrammarTokenizer(modelID: String) async -> Bool {
         await cache.hasCachedGrammarTokenizer(modelID: modelID)
+    }
+
+    /// How many compiled grammar templates the shared cache holds for the model.
+    /// Internal test seam (not public API).
+    static func cachedConstraintTemplateCount(modelID: String) async -> Int {
+        await cache.constraintTemplateCount(modelID: modelID)
     }
 
     /// Evicts every cached model, tokenizer, constraint template, and per-model
