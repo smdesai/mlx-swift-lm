@@ -311,10 +311,11 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         /// model's own call format.
         case jsonEnvelope
         /// The model's own call format where it writes XML function calls
-        /// (`ToolCallFormat.xmlFunction` and `.qwen35`: LFM3, LFM3-Omni, Qwen3 Coder), with a text
-        /// reply allowed once a tool result has come back (see
-        /// `SchemaConverter.encodeXMLFunctionToolCallingGrammar`); the JSON envelope for any
-        /// other format.
+        /// (`ToolCallFormat.xmlFunction` and `.qwen35`: LFM3, LFM3-Omni, Qwen3 Coder) or Gemma 4's
+        /// calls (`.gemma4`), with a text reply allowed once a tool result has come back (see
+        /// `SchemaConverter.encodeXMLFunctionToolCallingGrammar`,
+        /// `SchemaConverter.encodeGemma4ToolCallingGrammar`); the JSON envelope for any other
+        /// format.
         case modelFormat
     }
 
@@ -1131,24 +1132,30 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                 additionalContext: toolAwareContext))
 
                         // With `.modelFormat`, a model whose template writes XML
-                        // function calls (LFM3, Qwen3 Coder) is held to that syntax
-                        // rather than to the JSON envelope, which it never writes.
-                        // Once a tool result has come back since the latest prompt,
-                        // it may answer in text instead of calling a tool, and that
-                        // text is the reply; before that, it must call one (see
-                        // `encodeXMLFunctionToolCallingGrammar`).
-                        let xmlFunctionParser = Self.xmlFunctionParser(
+                        // function calls (LFM3, Qwen3 Coder) or Gemma 4's calls is held
+                        // to that syntax rather than to the JSON envelope, which it
+                        // never writes. Once a tool result has come back since the
+                        // latest prompt, it may answer in text instead of calling a
+                        // tool, and that text is the reply; before that, it must call
+                        // one (see `encodeXMLFunctionToolCallingGrammar`).
+                        let ownFormatParser = Self.ownFormatParser(
                             for: context.configuration.toolCallFormat,
                             grammar: requiredToolCallGrammar)
-                        let toolCallingGrammar =
-                            xmlFunctionParser != nil
-                            ? try SchemaConverter.encodeXMLFunctionToolCallingGrammar(
-                                tools: requiredToolDefinitions,
-                                allowsText: TranscriptConverter.toolOutputFollowsLatestPrompt(
-                                    in: request.transcript))
-                            : try SchemaConverter.encodeToolCallingGrammar(
-                                tools: requiredToolDefinitions
-                            )
+                        let allowsText = TranscriptConverter.toolOutputFollowsLatestPrompt(
+                            in: request.transcript)
+                        let toolCallingGrammar: String
+                        switch ownFormatParser == nil ? nil : context.configuration.toolCallFormat {
+                        case .gemma4?:
+                            toolCallingGrammar = try SchemaConverter.encodeGemma4ToolCallingGrammar(
+                                tools: requiredToolDefinitions, allowsText: allowsText)
+                        case .some:
+                            toolCallingGrammar =
+                                try SchemaConverter.encodeXMLFunctionToolCallingGrammar(
+                                    tools: requiredToolDefinitions, allowsText: allowsText)
+                        case nil:
+                            toolCallingGrammar = try SchemaConverter.encodeToolCallingGrammar(
+                                tools: requiredToolDefinitions)
+                        }
                         // The inner JSON envelope is still needed separately to
                         // seed `CompletionReserve` -- the wrapper tokens
                         // (`<tool_call>`, two `\n`s, `</tool_call>`) are small
@@ -1281,7 +1288,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
 
                         await emitRequiredToolCallEvent(
                             outputBuffer: outputBuffer,
-                            xmlFunctionParser: xmlFunctionParser,
+                            ownFormatParser: ownFormatParser,
                             toolSpecs: toolSpecs,
                             textReplyEntryID: entryID,
                             toolCallsEntryID: toolCallsEntryID,
@@ -2111,8 +2118,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         /// guided path emits a single `.toolCallDelta` with the arguments JSON
         /// and a freshly minted toolCallID.
         ///
-        /// With `xmlFunctionParser` (the grammar held the model to its XML
-        /// function syntax), the buffer is read by `readXMLFunctionOutput`.
+        /// With `ownFormatParser` (the grammar held the model to its own call
+        /// syntax), the buffer is read by `readOwnFormatOutput`.
         /// A call is emitted as the tool call. Where the grammar allowed
         /// text and the model replied in text instead, that text is emitted
         /// as the response under `textReplyEntryID`, as the Core AI port of
@@ -2125,15 +2132,15 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         /// into a response event.
         private func emitRequiredToolCallEvent(
             outputBuffer: String,
-            xmlFunctionParser: (any ToolCallParser)? = nil,
+            ownFormatParser: (any ToolCallParser)? = nil,
             toolSpecs: [[String: any Sendable]] = [],
             textReplyEntryID: String? = nil,
             toolCallsEntryID: String,
             channel: LanguageModelExecutorGenerationChannel
         ) async {
-            if let xmlFunctionParser {
-                switch Self.readXMLFunctionOutput(
-                    outputBuffer, parser: xmlFunctionParser, toolSpecs: toolSpecs)
+            if let ownFormatParser {
+                switch Self.readOwnFormatOutput(
+                    outputBuffer, parser: ownFormatParser, toolSpecs: toolSpecs)
                 {
                 case .call(let name, let argumentsJSON):
                     GuidedGenerationDiagnosticSink.current?.recordParse(
@@ -2188,23 +2195,24 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                 into: channel)
         }
 
-        /// The parser for a required call held to the model's own XML function
-        /// syntax, or `nil` where the call is held to the JSON envelope: with
-        /// `.jsonEnvelope`, or for a format that isn't XML function calls.
-        static func xmlFunctionParser(
+        /// The parser for a required call held to the model's own syntax, or `nil`
+        /// where the call is held to the JSON envelope: with `.jsonEnvelope`, or for
+        /// a format with no grammar of its own. XML function calls (LFM3, Qwen3
+        /// Coder) and Gemma 4's calls have one.
+        static func ownFormatParser(
             for format: ToolCallFormat?, grammar: MLXLanguageModel.RequiredToolCallGrammar
         ) -> (any ToolCallParser)? {
             guard grammar == .modelFormat else { return nil }
             switch format {
-            case .xmlFunction?, .qwen35?:
+            case .xmlFunction?, .qwen35?, .gemma4?:
                 return format?.createParser()
             default:
                 return nil
             }
         }
 
-        /// What a required-mode output under the XML function grammar holds.
-        enum XMLFunctionOutput: Equatable {
+        /// What a required-mode output under the model's own call syntax holds.
+        enum OwnFormatOutput: Equatable {
             /// One call, with its arguments as JSON.
             case call(name: String, argumentsJSON: String)
             /// Text and no call: the model's reply.
@@ -2216,25 +2224,28 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             case empty
         }
 
-        /// Reads `buffer`, the output of `encodeXMLFunctionToolCallingGrammar`.
+        /// Reads `buffer`, the output of the model's own-syntax grammar
+        /// (`encodeXMLFunctionToolCallingGrammar`, `encodeGemma4ToolCallingGrammar`).
         ///
-        /// The call starts at its `<tool_call>`; any text before it (where the
-        /// grammar allows text) is dropped. It counts only once it's closed: the
-        /// grammar always ends a call with `</tool_call>`, so a call without it
-        /// was cut off, even where the parser would accept it. The format's own
-        /// parser reads it with the tools' schemas, so a parameter's text becomes
-        /// the type its schema declares. A buffer with no `<tool_call>` is a
-        /// text reply.
-        static func readXMLFunctionOutput(
+        /// The call starts at the parser's start tag (`<tool_call>`, `<|tool_call>`);
+        /// any text before it (where the grammar allows text) is dropped. It counts
+        /// only once it's closed: the grammar always ends a call with the end tag
+        /// (`</tool_call>`, `<tool_call|>`), so a call without it was cut off, even
+        /// where the parser would accept it. The format's own parser reads it with
+        /// the tools' schemas, so a parameter's text becomes the type its schema
+        /// declares. A buffer with no start tag is a text reply.
+        static func readOwnFormatOutput(
             _ buffer: String, parser: any ToolCallParser, toolSpecs: [[String: any Sendable]]
-        ) -> XMLFunctionOutput {
-            guard let start = buffer.range(of: "<tool_call>") else {
+        ) -> OwnFormatOutput {
+            let startTag = parser.startTag ?? "<tool_call>"
+            let endTag = parser.endTag ?? "</tool_call>"
+            guard let start = buffer.range(of: startTag) else {
                 let text = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
                 return text.isEmpty ? .empty : .text(text)
             }
             let content = String(buffer[start.lowerBound...])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard content.hasSuffix("</tool_call>"),
+            guard content.hasSuffix(endTag),
                 let call = parser.parse(content: content, tools: toolSpecs),
                 let argumentsData = try? JSONEncoder().encode(call.function.arguments),
                 let argumentsJSON = String(data: argumentsData, encoding: .utf8)

@@ -64,20 +64,20 @@ struct XMLFunctionToolCallingTests {
     // MARK: - Choosing the grammar
 
     /// The JSON envelope unless the model asks for its own format, and its own format only where
-    /// that is XML function calls.
+    /// it has a grammar: XML function calls and Gemma 4's calls.
     @Test
-    func theModelsOwnFormatOnlyForXMLFunctionCalls() {
+    func theModelsOwnFormatOnlyWhereItHasAGrammar() {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
-        let xmlFormats: Set<ToolCallFormat> = [.xmlFunction, .qwen35]
+        let ownFormats: Set<ToolCallFormat> = [.xmlFunction, .qwen35, .gemma4]
         for format in ToolCallFormat.allCases {
-            let own = MLXLanguageModel.Executor.xmlFunctionParser(
+            let own = MLXLanguageModel.Executor.ownFormatParser(
                 for: format, grammar: .modelFormat)
-            #expect((own != nil) == xmlFormats.contains(format), "\(format)")
-            let envelope = MLXLanguageModel.Executor.xmlFunctionParser(
+            #expect((own != nil) == ownFormats.contains(format), "\(format)")
+            let envelope = MLXLanguageModel.Executor.ownFormatParser(
                 for: format, grammar: .jsonEnvelope)
             #expect(envelope == nil, "\(format)")
         }
-        #expect(MLXLanguageModel.Executor.xmlFunctionParser(for: nil, grammar: .modelFormat) == nil)
+        #expect(MLXLanguageModel.Executor.ownFormatParser(for: nil, grammar: .modelFormat) == nil)
     }
 
     @Test
@@ -142,6 +142,37 @@ struct XMLFunctionToolCallingTests {
         #expect(try read(buffer) == .unreadableCall)
     }
 
+    // MARK: - Gemma 4's calls
+
+    /// A call in Gemma 4's syntax, read by its own parser with the schema's types.
+    @Test
+    func aGemmaCallIsReadWithItsSchemaTypes() throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let output = try read(
+            #"<|tool_call>call:search_context{limit:5,query:<|"|>Falcon launch date<|"|>}<tool_call|>"#,
+            format: .gemma4)
+        guard case .call(let name, let argumentsJSON) = output else {
+            Issue.record("expected a call, got \(output)")
+            return
+        }
+        #expect(name == "search_context")
+        let arguments = try #require(
+            JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any])
+        #expect(arguments["query"] as? String == "Falcon launch date")
+        #expect(arguments["limit"] as? Int == 5)
+    }
+
+    @Test
+    func aGemmaReplyAndACutOffGemmaCall() throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        #expect(
+            try read("Priya owns Project Falcon.", format: .gemma4)
+                == .text("Priya owns Project Falcon."))
+        #expect(
+            try read(#"<|tool_call>call:search_context{query:<|"|>Fal"#, format: .gemma4)
+                == .unreadableCall)
+    }
+
     @Test
     func whitespaceIsEmpty() throws {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
@@ -164,13 +195,15 @@ struct XMLFunctionToolCallingTests {
         """
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
-    private func read(_ buffer: String) throws -> MLXLanguageModel.Executor.XMLFunctionOutput {
+    private func read(
+        _ buffer: String, format: ToolCallFormat = .xmlFunction
+    ) throws -> MLXLanguageModel.Executor.OwnFormatOutput {
         let search = Transcript.ToolDefinition(
             name: "search_context", description: "Search the notes",
             parameters: SearchArgs.generationSchema)
         let toolSpecs = try ToolCallingConversions.makeToolSpecs(from: [search])
-        return MLXLanguageModel.Executor.readXMLFunctionOutput(
-            buffer, parser: ToolCallFormat.xmlFunction.createParser(), toolSpecs: toolSpecs)
+        return MLXLanguageModel.Executor.readOwnFormatOutput(
+            buffer, parser: format.createParser(), toolSpecs: toolSpecs)
     }
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
