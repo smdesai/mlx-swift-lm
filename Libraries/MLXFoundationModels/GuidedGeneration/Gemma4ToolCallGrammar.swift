@@ -33,7 +33,10 @@ extension SchemaConverter {
         let toolTags: [[String: Any]] = try tools.map { tool in
             let paramsData = try encoder.encode(tool.parameters)
             let paramsAny = try JSONSerialization.jsonObject(with: paramsData)
-            let schema = boundingLists(paramsAny) as? [String: Any] ?? [:]
+            // Lists keep their item bound; the strings in them aren't bounded, which would cost
+            // seconds to compile against Gemma's vocabulary (`boundingLists`). A string ends at
+            // `<|"|>`, its own token, and the generation's token budget still bounds it.
+            let schema = boundingLists(paramsAny, boundsStrings: false) as? [String: Any] ?? [:]
             return [
                 "type": "tag",
                 "begin": "<|tool_call>call:\(tool.name)",

@@ -635,6 +635,9 @@ struct ToolCallingSchemaTests {
         #"<|tool_call>call:cite{answer:<|"|>Priya owns it.<|"|>,sources:[<|"|>note-falcon<|"|>,<|"|>note-heron<|"|>]}<tool_call|>"#,
         #"<|tool_call>call:cite{answer:<|"|>None, sadly: {it's [unknown]}.<|"|>,sources:[]}<tool_call|>"#,
         #"<|tool_call>call:add{a:2,b:-3}<tool_call|>"#,
+        #"<|tool_call>call:cite{answer:<|"|>x<|"|>,sources:[<|"|>"#
+            + String(repeating: "n", count: 200)
+            + #"<|"|>]}<tool_call|>"#,  // a list's strings aren't bounded
         #"<|tool_call>call:search{query:<|"|>Falcon launch date<|"|>}<tool_call|>"#,
         #"<|tool_call>call:search{limit:5,query:<|"|>Falcon<|"|>}<tool_call|>"#,
         #"<|tool_call>call:book_trip{destination:<|"|>Austin<|"|>,origin:<|"|>Boston<|"|>,traveler:{age:41,name:<|"|>Priya<|"|>,passport:{country:<|"|>US<|"|>,number:<|"|>X1<|"|>}}}<tool_call|>"#,
@@ -654,10 +657,28 @@ struct ToolCallingSchemaTests {
         #"<|tool_call>call:add{a: "#,  // whitespace
         #"<|tool_call>call:search{query:<|"|>x<|"|>,limit:"#,  // `limit` comes before `query`
         #"<|tool_call>call:send_email{"#,  // not a tool
+        #"<|tool_call>call:cite{answer:<|"|>x<|"|>,sources:["#
+            + Array(repeating: #"<|"|>s<|"|>"#, count: 16).joined(separator: ",") + ",",  // a 17th item
     ])
     func gemma4GrammarHoldsArgumentsToTheSchema(prefix: String) throws {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
         #expect(!commits(prefix, try gemmaConstraint(allowsText: false)), "\(prefix)")
+    }
+
+    /// Lists keep their item bound, but the strings in them aren't bounded: a bound costs seconds to
+    /// compile against Gemma's vocabulary (`boundingLists`). A bound the schema sets is kept.
+    @Test
+    func gemma4GrammarBoundsListItemsButNotTheirStrings() throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let grammar = try SchemaConverter.encodeGemma4ToolCallingGrammar(
+            tools: [gemmaTool("cite", CiteArgs.self)], allowsText: false)
+        #expect(grammar.contains("{0,\(SchemaConverter.toolCallListItemLimit - 1)}"))
+        #expect(!grammar.contains("{0,\(SchemaConverter.toolCallListStringLengthLimit)}"))
+        let bounded = Gemma4ArgumentGrammar.ebnf(forArguments: [
+            "type": "object", "required": ["code"],
+            "properties": ["code": ["type": "string", "maxLength": 5]],
+        ])
+        #expect(bounded.contains("gemma_str_char{0,5}"))
     }
 
     /// With `allowsText` the output may open with text or end before any call; without it, it

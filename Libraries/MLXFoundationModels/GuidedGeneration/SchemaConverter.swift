@@ -359,21 +359,32 @@ enum SchemaConverter {
     static let toolCallListItemLimit = 16
     static let toolCallListStringLengthLimit = 120
 
-    /// `schema` with `maxItems` on its lists and `maxLength` on the strings in them, where it sets
-    /// none; nested properties, items and `$defs` included.
-    static func boundingLists(_ schema: Any, inList: Bool = false) -> Any {
+    /// `schema` with `maxItems` on its lists and, with `boundsStrings`, `maxLength` on the strings
+    /// in them, where it sets none; nested properties, items and `$defs` included.
+    ///
+    /// A string bound is costly to compile: xgrammar unrolls a bounded repetition of up to 128 into
+    /// one rule per step, and precomputes each rule's token masks against the whole vocabulary. For
+    /// Gemma 4 (262,144 tokens) a 120-character bound took 2-3 s of a 2-3 s compile on a Mac, against
+    /// 0.1 s without it, for no cost while generating either way.
+    static func boundingLists(_ schema: Any, inList: Bool = false, boundsStrings: Bool = true)
+        -> Any
+    {
         guard var object = schema as? [String: Any] else { return schema }
         for (key, value) in object {
             switch key {
             case "items":
-                object[key] = boundingLists(value, inList: true)
+                object[key] = boundingLists(value, inList: true, boundsStrings: boundsStrings)
             case "properties", "$defs":
                 if let members = value as? [String: Any] {
-                    object[key] = members.mapValues { boundingLists($0, inList: inList) }
+                    object[key] = members.mapValues {
+                        boundingLists($0, inList: inList, boundsStrings: boundsStrings)
+                    }
                 }
             case "anyOf", "oneOf", "allOf":
                 if let alternatives = value as? [Any] {
-                    object[key] = alternatives.map { boundingLists($0, inList: inList) }
+                    object[key] = alternatives.map {
+                        boundingLists($0, inList: inList, boundsStrings: boundsStrings)
+                    }
                 }
             default:
                 break
@@ -383,7 +394,7 @@ enum SchemaConverter {
         if type == "array", object["maxItems"] == nil {
             object["maxItems"] = toolCallListItemLimit
         }
-        if type == "string", inList, object["maxLength"] == nil {
+        if type == "string", inList, boundsStrings, object["maxLength"] == nil {
             object["maxLength"] = toolCallListStringLengthLimit
         }
         return object
