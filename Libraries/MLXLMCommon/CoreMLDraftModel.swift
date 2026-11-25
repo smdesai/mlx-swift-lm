@@ -273,10 +273,13 @@ func mlxArrayFromMultiArray(_ multi: MLMultiArray) -> MLXArray {
     let count = shape.reduce(1, *)
 
     switch multi.dataType {
+    // Swift has no Float16 on x86_64 (as in mlx-swift's DType.swift); there it takes the fallback below.
+    #if !arch(x86_64)
     case .float16:
         let byteCount = count * MemoryLayout<Float16>.size
         let data = Data(bytes: multi.dataPointer, count: byteCount)
         return MLXArray(data, shape, type: Float16.self)
+    #endif
 
     case .float32:
         let byteCount = count * MemoryLayout<Float>.size
