@@ -1693,7 +1693,13 @@ public class BatchKVCache: BaseKVCache, BatchPositionedKVCache {
     private var values: MLXArray?
 
     /// Per-sequence left padding amounts [B]
-    public var leftPadding: MLXArray
+    public var leftPadding: MLXArray {
+        didSet { maxLeftPadding = nil }
+    }
+
+    /// `leftPadding`'s largest value, read once each time it changes: `makeMask` needs it at every
+    /// decoding step, and reading it from the array waits for all the GPU work queued before.
+    private var maxLeftPadding: Int32?
 
     /// Per-sequence offsets (can be negative initially) [B]
     public private(set) var batchOffset: MLXArray
@@ -1918,7 +1924,8 @@ public class BatchKVCache: BaseKVCache, BatchPositionedKVCache {
         // For single-token generation with no padding, use .none like standard caches
         // This matches KVCacheSimple behavior and avoids unnecessary mask computation
         if n == 1 {
-            let maxPadding = leftPadding.max().item(Int32.self)
+            let maxPadding = maxLeftPadding ?? leftPadding.max().item(Int32.self)
+            maxLeftPadding = maxPadding
             if maxPadding == 0 && windowSize == nil {
                 return .none
             }
