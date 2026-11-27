@@ -313,25 +313,22 @@ public class BatchGenerator {
 
         var promptCache: [KVCache]
         var inputTokens: MLXArray
-        var lastLogits: MLXArray? = nil  // Captures logits from prefill for first token generation
 
         // New prompts - left-pad inputs
         if maxCacheLength == 0 {
             inputTokens = leftPadPrompts(inputs, maxLength: maxLength)
             promptCache = try makeBatchCache(leftPadding: padding)
 
-            // Process ALL prompt tokens in prefill (matching non-batch behavior)
-            // This processes all tokens in a single pass (or chunked passes for long prompts)
-            // and extracts logits from the final token, which is exactly what non-batch mode does.
-            while inputTokens.dim(1) > 0 {
-                // Process ALL remaining tokens (up to prefillStepSize)
-                let nToProcess = min(prefillStepSize, inputTokens.dim(1))
+            // Every token but the last fills the cache, its logits never computed (MLX doesn't evaluate
+            // the unused LM head); the last token is the first step below, so only its logits are:
+            // [batch, 1, vocabulary]. Keeping the final chunk's logits held [batch, chunk, vocabulary]
+            // instead: with Gemma 4's 262,144-token vocabulary, three ~590-token prompts took ~1.9 GB
+            // more, and iOS killed the app.
+            while inputTokens.dim(1) > 1 {
+                let nToProcess = min(prefillStepSize, inputTokens.dim(1) - 1)
                 let chunk = inputTokens[0..., ..<nToProcess]
 
-                let result = model(LMInput.Text(tokens: chunk), cache: promptCache, state: nil)
-
-                // Keep the logits from the last chunk - we'll use them for first token generation
-                lastLogits = result.logits
+                _ = model(LMInput.Text(tokens: chunk), cache: promptCache, state: nil)
 
                 // CRITICAL FIX: Synchronize all cache offsets
                 // Some models (like Granite hybrid) have non-attention layers that don't update their cache.
@@ -398,17 +395,8 @@ public class BatchGenerator {
         let y: MLXArray
         let logprobs: MLXArray
 
-        if let prefillLogits = lastLogits {
-            // Use logits from prefill (matching non-batch behavior)
-            // Extract logits for the last token position (index -1)
-            let extractedLogits = prefillLogits[0..., -1, 0...]
-
-            logprobs = extractedLogits - logSumExp(extractedLogits, axis: -1, keepDims: true)
-            y = sampler.sample(logits: logprobs)
-        } else {
-            // Fallback for existing caches case - use step()
-            (y, logprobs) = step(inputTokens, cache: promptCache)
-        }
+        // The last prompt token (or, with caches, each prompt's last token again) is the first step.
+        (y, logprobs) = step(inputTokens, cache: promptCache)
 
         asyncEval(y, logprobs)
 
