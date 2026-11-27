@@ -67,7 +67,8 @@ public enum BatchedGuidedGenerationError: Error, Equatable {
 /// step whose result is dropped with the row.
 ///
 /// Not covered (the single loop's options a batch doesn't take): prompt snapshots
-/// (`PromptCacheStore`, every prompt is read in full), KV-cache quantization, and media.
+/// (`PromptCacheStore`, every prompt is read in full; `row(for:...)` takes them), KV-cache
+/// quantization, and media.
 public enum BatchedGuidedGeneration {
 
     /// Runs `requests` as one batch, yielding each one's text deltas through `emit` with the
@@ -143,12 +144,66 @@ public enum BatchedGuidedGeneration {
             }
         }
     }
+
+    /// `request` as a row to add to a running `BatchGenerator`: the prompt tokens to insert, the
+    /// caches to insert them with (empty for new ones), and the row.
+    ///
+    /// With `promptCache`, the prompt is planned as `GuidedGenerationLoop.run` plans it: the row
+    /// continues from the longest snapshot it extends, a checkpoint is read here, and the row
+    /// keeps its whole prompt once the batch has read it. Nil when the request can't be a row:
+    /// media, a mask, or a snapshot with model state, which a batch doesn't carry.
+    package static func row(
+        for request: BatchedGuidedRequest, context: ModelContext, vocabSize: Int,
+        promptCache: PromptCacheStore?, prefill: PrefillParameters,
+        emit: @escaping (String) -> Bool
+    ) throws -> (prompt: [Int], caches: [KVCache], row: GuidedBatchRow)? {
+        let input = request.input
+        guard
+            input.image == nil, input.video == nil, input.audio == nil, input.text.mask == nil,
+            input.text.tokens.size > 0
+        else { return nil }
+        let promptTokens = input.text.tokens.flattened().asType(.int32).asArray(Int32.self).map(
+            Int.init)
+        let stopTokenIDs = GuidedGenerationLoop.buildStopTokenIDs(
+            tokenizer: context.tokenizer, configuration: context.configuration)
+        func makeRow(reused: Int) -> GuidedBatchRow {
+            GuidedBatchRow(
+                request: request, vocabSize: vocabSize, stopTokenIDs: stopTokenIDs,
+                tokenizer: context.tokenizer, emit: emit,
+                promptSnapshot: promptCache.map { ($0, promptTokens) }, reusedPromptTokens: reused)
+        }
+        guard let promptCache else { return (promptTokens, [], makeRow(reused: 0)) }
+
+        let plan = promptCache.plan(for: promptTokens)
+        guard plan.restored?.state == nil else { return nil }
+        var storage = plan.restored?.storage
+        var promptStart = plan.reusedTokenCount
+        if let checkpoint = plan.checkpoint {
+            // As the single loop: read up to where this prompt parts from an earlier one, and keep it.
+            let checkpointStorage =
+                try storage
+                ?? KVCacheStorage(context.model.newCache(parameters: nil), plan: .disabled)
+            let state = try GuidedGenerationLoop.read(
+                LMInput(tokens: input.text.tokens[.ellipsis, promptStart ..< checkpoint]),
+                model: context.model, storage: checkpointStorage, state: nil, prefill: prefill)
+            promptCache.save(
+                tokens: Array(promptTokens[..<checkpoint]), storage: checkpointStorage, state: state
+            )
+            guard state == nil else { return nil }
+            storage = checkpointStorage
+            promptStart = checkpoint
+        }
+        return (
+            Array(promptTokens[promptStart...]), storage?.cache ?? [],
+            makeRow(reused: plan.reusedTokenCount)
+        )
+    }
 }
 
 /// One request's guided generation as a batch row: `GuidedGenerationLoop.run`'s rules, a step at
 /// a time. Its loop body, from the mask check to the commit and fast-forward, is
 /// `sample(logits:)` then `didSample(token:)`; feeding is the batch's.
-final class GuidedBatchRow: BatchRowController {
+package final class GuidedBatchRow: BatchRowController {
     private let constraint: GrammarConstraint
     private let vocabSize: Int
     private let maxTokens: Int
@@ -161,6 +216,8 @@ final class GuidedBatchRow: BatchRowController {
     private let unknownTokenId: Int?
     private let diagnosticSink: GuidedGenerationDiagnosticSink?
     private let emit: (String) -> Bool
+    /// Where the whole prompt is kept once the batch has read it, and its tokens.
+    private let promptSnapshot: (store: PromptCacheStore, tokens: [Int])?
 
     private var detokenizer: any StreamingDetokenizer
     private var whitespaceTracker: WhitespaceRunTracker
@@ -171,11 +228,14 @@ final class GuidedBatchRow: BatchRowController {
     private var consumerStopped = false
 
     /// Set when the row ends: what `GuidedGenerationLoop.run` returns or throws.
-    private(set) var result: Result<Int, any Error>?
+    package private(set) var result: Result<Int, any Error>?
+    /// How many prompt tokens a restored snapshot held.
+    package let reusedPromptTokenCount: Int
 
     init(
         request: BatchedGuidedRequest, vocabSize: Int, stopTokenIDs: Set<Int>,
-        tokenizer: any Tokenizer, emit: @escaping (String) -> Bool
+        tokenizer: any Tokenizer, emit: @escaping (String) -> Bool,
+        promptSnapshot: (store: PromptCacheStore, tokens: [Int])? = nil, reusedPromptTokens: Int = 0
     ) {
         self.constraint = request.constraint
         self.vocabSize = vocabSize
@@ -190,14 +250,30 @@ final class GuidedBatchRow: BatchRowController {
         self.unknownTokenId = tokenizer.unknownTokenId
         self.diagnosticSink = request.diagnosticSink
         self.emit = emit
+        self.promptSnapshot = promptSnapshot
+        self.reusedPromptTokenCount = reusedPromptTokens
         self.detokenizer = tokenizer.makeStreamingDetokenizer()
         self.whitespaceTracker = WhitespaceRunTracker(
             whitespaceTokenIDs: request.whitespaceTokenIDs)
-        // No prompt snapshots in a batch.
-        request.diagnosticSink?.recordReusedPromptTokens(0)
+        request.diagnosticSink?.recordReusedPromptTokens(reusedPromptTokens)
     }
 
-    func sample(logits: MLXArray) -> MLXArray? {
+    package var wantsPromptCache: Bool { promptSnapshot != nil }
+
+    package func didRead(promptCache: [KVCache]) {
+        guard let promptSnapshot else { return }
+        // Compact copies: a row's slice of the batch's arrays would keep every row's alive.
+        for var cache in promptCache {
+            let metaState = cache.metaState
+            cache.state = cache.state.map { contiguous($0) }
+            cache.metaState = metaState
+        }
+        promptSnapshot.store.save(
+            tokens: promptSnapshot.tokens, storage: KVCacheStorage(promptCache, plan: .disabled),
+            state: nil)
+    }
+
+    package func sample(logits: MLXArray) -> MLXArray? {
         // The single loop's `while tokenCount < maxTokens`.
         guard tokenCount < maxTokens else {
             finish()
@@ -229,7 +305,7 @@ final class GuidedBatchRow: BatchRowController {
             logits: logits, maskArray: maskArray, closingBias: bias)
     }
 
-    func didSample(token tokenId: Int) -> BatchRowDecision {
+    package func didSample(token tokenId: Int) -> BatchRowDecision {
         guard let mask else { preconditionFailure("didSample(token:) without sample(logits:)") }
         self.mask = nil
 

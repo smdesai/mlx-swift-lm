@@ -88,6 +88,25 @@ Consider `includeSchemaInPrompt: false` when:
 - Your instructions or prompt already describe the response.
 - You want to control the wording or placement within the transcript, such as in cases where multiple different schemas are used within a single session.
 
+## Batching
+
+Requests to one loaded model run one at a time by default: a request that arrives while another generates waits for it. Pass `batching:` to serve requests that overlap as one batch instead, such as several agents running at once:
+
+```swift
+let model = MLXLanguageModel(
+    configuration: configuration,
+    capabilities: [.guidedGeneration, .toolCalling],
+    batching: .init(maxRows: 4, companionWait: .milliseconds(20)),
+    weightsLocation: weightsLocation,
+    load: load)
+```
+
+A request that arrives while others are waiting or generating joins one running batch as its own row, and leaves when it finishes. Every step of the batch reads all its rows' next tokens in one forward pass. Each request keeps its own sampling, grammar (typed answers and required tool calls), token budget, streamed text, usage and errors. With greedy sampling, a request writes what it writes alone.
+
+- **Alone, as before.** A request that finds the model idle waits up to `companionWait` for others. If none arrives, it runs exactly as without batching.
+- **Prompt reuse.** A row continues from the longest prompt snapshot it extends, as a request alone does, and its whole prompt is kept once the batch has read it. So an agent's next turn reads only what's new, batched or not. The store keeps two snapshots per row (at least four), so that interleaved conversations don't push each other's out.
+- **What runs as a row.** Unconstrained text, typed answers and required tool calls, for prompts of tokens alone. Anything else (allowed tool calls, reasoning, images) runs alone between the batch's steps. Up to `maxRows` requests generate at once; the rest wait for a row to finish.
+
 ## Availability
 
 `MLXLanguageModel` exposes an `availability` property — `.available`, `.downloading`, `.unavailable(...)` — for gating on model and download state.

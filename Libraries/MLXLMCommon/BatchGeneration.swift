@@ -57,6 +57,18 @@ public protocol BatchRowController: AnyObject {
     /// The value of the token `sample(logits:)` returned, once the step feeding it is scheduled:
     /// whether the row goes on, and what to force after it.
     func didSample(token: Int) -> BatchRowDecision
+
+    /// Whether the row wants its cache once its prompt is read (`didRead(promptCache:)`).
+    var wantsPromptCache: Bool { get }
+
+    /// The row's own cache once its whole prompt is read, before any token it chose is fed, as
+    /// single-sequence caches (lazy).
+    func didRead(promptCache: [KVCache])
+}
+
+extension BatchRowController {
+    public var wantsPromptCache: Bool { false }
+    public func didRead(promptCache: [KVCache]) {}
 }
 
 /// What a ``BatchRowController`` does after the token it chose.
@@ -390,6 +402,12 @@ public class BatchGenerator {
 
         stats.promptTokens += lengths.reduce(0, +)
 
+        // The chunks a single sequence's prefill reads (`PrefillParameters.forEachChunk`): equal ones,
+        // so a row's cache is computed as a request alone computes its own.
+        let chunkLength =
+            PrefillParameters(stepSize: prefillStepSize).chunkLength(forChunking: maxLength - 1)
+            ?? prefillStepSize
+
         var promptCache: [KVCache]
         var inputTokens: MLXArray
 
@@ -404,7 +422,7 @@ public class BatchGenerator {
             // instead: with Gemma 4's 262,144-token vocabulary, three ~590-token prompts took ~1.9 GB
             // more, and iOS killed the app.
             while inputTokens.dim(1) > 1 {
-                let nToProcess = min(prefillStepSize, inputTokens.dim(1) - 1)
+                let nToProcess = min(chunkLength, inputTokens.dim(1) - 1)
                 let chunk = inputTokens[0..., ..<nToProcess]
 
                 _ = model(LMInput.Text(tokens: chunk), cache: promptCache, state: nil)
@@ -444,7 +462,7 @@ public class BatchGenerator {
 
             // Process prompt in chunks
             while inputTokens.dim(1) > 1 {
-                let nToProcess = min(prefillStepSize, inputTokens.dim(1) - 1)
+                let nToProcess = min(chunkLength, inputTokens.dim(1) - 1)
                 let chunk = inputTokens[0..., ..<nToProcess]
 
                 let _ = model(LMInput.Text(tokens: chunk), cache: promptCache, state: nil)
@@ -492,6 +510,11 @@ public class BatchGenerator {
             forced: forced,
             inputs: rowInputs
         )
+        // The step above fed each prompt's last token: the caches now hold exactly the prompts.
+        for (row, controller) in controllers.enumerated() where controller?.wantsPromptCache == true
+        {
+            controller?.didRead(promptCache: batch.extractCache(at: row))
+        }
         // A row its controller ended before choosing a first token is never fed one.
         if !finished.isEmpty {
             let keepIdx = (0 ..< batch.count).filter { !finished.contains($0) }

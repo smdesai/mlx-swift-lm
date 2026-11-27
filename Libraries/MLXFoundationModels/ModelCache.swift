@@ -298,14 +298,15 @@ actor ModelCache {
         lastErrors.removeValue(forKey: modelID)
     }
 
-    /// The model's prompt-cache store, created the first time it's asked for.
+    /// The model's prompt-cache store, created the first time it's asked for, keeping
+    /// `capacity` snapshots (nil: the store's default).
     ///
     /// One store per model: every request the adapter sends uses the same cache
     /// configuration (the default), so a snapshot always fits the next request's
     /// cache.
-    func promptCache(modelID: String) -> PromptCacheStore {
+    func promptCache(modelID: String, capacity: Int? = nil) -> PromptCacheStore {
         if let store = promptCaches[modelID] { return store }
-        let store = PromptCacheStore()
+        let store = capacity.map { PromptCacheStore(capacity: $0) } ?? PromptCacheStore()
         promptCaches[modelID] = store
         return store
     }
