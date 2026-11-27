@@ -32,6 +32,52 @@ public struct BatchResponse {
     }
 }
 
+// MARK: - Per-Row Control
+
+/// One row of a ``BatchGenerator`` batch that chooses its own tokens: a request with its own
+/// constraint (a grammar), sampling and end, in place of the generator's `sampler`, `stopTokens`
+/// and `maxTokens`, which don't apply to it.
+///
+/// Each step feeds every row one token. A row with forced tokens pending is fed the next of
+/// them and isn't asked; any other row is asked for its next token from its row of the step's
+/// logits (`sample(logits:)`).
+///
+/// The batch doesn't wait for a chosen token's value: the next step is fed it straight from the
+/// GPU, and the controller is told the value (`didSample(token:)`) once that step's forward pass
+/// is scheduled, before it's asked again. So a controller's CPU work (committing the token to a
+/// grammar, computing the next mask) runs while the GPU does, and so does building and encoding
+/// the next step: a controller must not need a token's value to choose the one after it before
+/// `didSample(token:)`.
+public protocol BatchRowController: AnyObject {
+    /// This row's next token, lazily (a one-element integer array), from its row of the step's
+    /// logits, `[1, vocabulary]`: the model's raw logits, not log-probabilities. Nil ends the row
+    /// without a token.
+    func sample(logits: MLXArray) -> MLXArray?
+
+    /// The value of the token `sample(logits:)` returned, once the step feeding it is scheduled:
+    /// whether the row goes on, and what to force after it.
+    func didSample(token: Int) -> BatchRowDecision
+}
+
+/// What a ``BatchRowController`` does after the token it chose.
+public enum BatchRowDecision: Equatable, Sendable {
+    /// Go on: feed each of `forcing` in the steps after the token, one per step (a batch step
+    /// feeds every row one token), before the row is asked again.
+    case `continue`(forcing: [Int])
+    /// The row is done and leaves the batch at the end of this step: the token went into the step
+    /// now running (to no use), and nothing more does.
+    case finish
+}
+
+/// What a controlled row is fed in the coming step.
+enum BatchRowInput {
+    /// A forced token.
+    case forced(Int)
+    /// The token its controller chose, still on the GPU; the controller is told its value once the
+    /// step feeding it is scheduled.
+    case chosen(MLXArray)
+}
+
 // MARK: - Batch Structure
 
 /// Represents a batch of sequences being generated
@@ -54,6 +100,17 @@ public struct Batch {
     /// Batch-aware KV caches
     public var cache: [KVCache]
 
+    /// Each row's controller, nil for rows the generator samples itself.
+    var controllers: [BatchRowController?]
+
+    /// Each controlled row's tokens still to force after `inputs`, fed one per step before its
+    /// controller is asked again.
+    var forced: [[Int]]
+
+    /// What each controlled row is fed in the coming step (the tokens of `y`); nil for other rows,
+    /// and before a prompt's first step.
+    var inputs: [BatchRowInput?]
+
     public var count: Int { uids.count }
 
     /// Filter to keep only specified indices
@@ -62,6 +119,9 @@ public struct Batch {
         logprobs = keepIdx.map { logprobs[$0] }
         maxTokens = keepIdx.map { maxTokens[$0] }
         numTokens = keepIdx.map { numTokens[$0] }
+        controllers = keepIdx.map { controllers[$0] }
+        forced = keepIdx.map { forced[$0] }
+        inputs = keepIdx.map { inputs[$0] }
 
         let keepIndices = MLXArray(keepIdx.map { Int32($0) })
         y = y[keepIndices]
@@ -78,6 +138,9 @@ public struct Batch {
         logprobs.append(contentsOf: other.logprobs)
         numTokens.append(contentsOf: other.numTokens)
         maxTokens.append(contentsOf: other.maxTokens)
+        controllers.append(contentsOf: other.controllers)
+        forced.append(contentsOf: other.forced)
+        inputs.append(contentsOf: other.inputs)
 
         for (c, o) in zip(cache, other.cache) {
             extendCacheEntry(c, with: o)
@@ -153,6 +216,11 @@ private func extractCacheEntry(_ cache: KVCache, at index: Int) -> KVCache {
 // MARK: - Batch Generator
 
 /// Generator for parallel sequence generation
+///
+/// A prompt inserted with a ``BatchRowController`` chooses its own tokens (see the protocol); its
+/// responses still report each token fed to the model, chosen or forced. When its controller ends
+/// it, that `next()`'s response for it has `finishReason` "controller" and no cache, and the row
+/// leaves the batch. A row ended before its first token was fed gets no response.
 public class BatchGenerator {
 
     /// Response for a single sequence in the batch
@@ -164,8 +232,12 @@ public class BatchGenerator {
         public let promptCache: [KVCache]?
     }
 
+    private typealias Prompt = (
+        uid: Int, tokens: [Int], maxTokens: Int, cache: [KVCache], controller: BatchRowController?
+    )
+
     private let model: any LanguageModel
-    private var unprocessedPrompts: [(uid: Int, tokens: [Int], maxTokens: Int, cache: [KVCache])]
+    private var unprocessedPrompts: [Prompt]
 
     public var maxTokens: Int
     public var stopTokens: Set<Int>
@@ -199,17 +271,23 @@ public class BatchGenerator {
     }
 
     /// Insert prompts for generation
+    /// - Parameters:
+    ///   - controllers: Each prompt's ``BatchRowController``, or nil (the default) for prompts the
+    ///     generator samples with `sampler` and ends at `stopTokens` or `maxTokens`.
     /// - Returns: UIDs for the inserted prompts
     @discardableResult
     public func insert(
         prompts: [[Int]],
         maxTokens: [Int]? = nil,
-        caches: [[KVCache]]? = nil
+        caches: [[KVCache]]? = nil,
+        controllers: [BatchRowController?]? = nil
     ) throws -> [Int] {
         var uids: [Int] = []
 
         let maxToks = maxTokens ?? Array(repeating: self.maxTokens, count: prompts.count)
         var promptCaches = caches ?? Array(repeating: [KVCache](), count: prompts.count)
+        let rowControllers =
+            controllers ?? Array(repeating: BatchRowController?.none, count: prompts.count)
 
         // Create default caches if not provided
         for i in 0 ..< promptCaches.count where promptCaches[i].isEmpty {
@@ -220,7 +298,7 @@ public class BatchGenerator {
             let prompt = prompts[i]
             let maxTok = maxToks[i]
             let cache = promptCaches[i]
-            unprocessedPrompts.append((uidCount, prompt, maxTok, cache))
+            unprocessedPrompts.append((uidCount, prompt, maxTok, cache, rowControllers[i]))
             uids.append(uidCount)
             uidCount += 1
         }
@@ -295,13 +373,14 @@ public class BatchGenerator {
         }
     }
 
-    private func processPrompts(
-        _ prompts: [(uid: Int, tokens: [Int], maxTokens: Int, cache: [KVCache])]
-    ) throws -> Batch {
+    /// Prefills `prompts` and chooses each one's first token. Nil when every row's controller
+    /// finished it at that first choice.
+    private func processPrompts(_ prompts: [Prompt]) throws -> Batch? {
         let uids = prompts.map { $0.uid }
         let inputs = prompts.map { $0.tokens }
         let maxTokens = prompts.map { $0.maxTokens }
         let caches = prompts.map { $0.cache }
+        let controllers = prompts.map { $0.controller }
 
         let cacheLengths = caches.map { cacheLength($0) }
         let maxCacheLength = cacheLengths.max() ?? 0
@@ -392,22 +471,34 @@ public class BatchGenerator {
         }
 
         // Generate first token
-        let y: MLXArray
-        let logprobs: MLXArray
 
         // The last prompt token (or, with caches, each prompt's last token again) is the first step.
-        (y, logprobs) = step(inputTokens, cache: promptCache)
+        var forced = Array(repeating: [Int](), count: uids.count)
+        var rowInputs = Array(repeating: BatchRowInput?.none, count: uids.count)
+        let (y, logprobs, _, finished) = step(
+            inputTokens, cache: promptCache, controllers: controllers, forced: &forced,
+            inputs: &rowInputs)
 
         asyncEval(y, logprobs)
 
-        return Batch(
+        var batch = Batch(
             uids: uids,
             y: y,
             logprobs: (0 ..< uids.count).map { logprobs[$0] },
             maxTokens: maxTokens,
             numTokens: Array(repeating: 0, count: uids.count),
-            cache: promptCache
+            cache: promptCache,
+            controllers: controllers,
+            forced: forced,
+            inputs: rowInputs
         )
+        // A row its controller ended before choosing a first token is never fed one.
+        if !finished.isEmpty {
+            let keepIdx = (0 ..< batch.count).filter { !finished.contains($0) }
+            guard !keepIdx.isEmpty else { return nil }
+            batch.filter(keepIdx: keepIdx)
+        }
+        return batch
     }
 
     private func mergeCaches(_ caches: [[KVCache]]) -> [KVCache] {
@@ -448,7 +539,16 @@ public class BatchGenerator {
         return layerCaches[0]
     }
 
-    private func step(_ inputTokens: MLXArray, cache: [KVCache]) -> (MLXArray, MLXArray) {
+    /// Feeds `inputTokens` and chooses each row's next token: the next of its `forced` tokens, its
+    /// controller's choice, or else `sampler`'s. Returns the tokens (lazy), the log-probabilities,
+    /// the values of the tokens fed when every row has a controller (nil otherwise), and the rows
+    /// whose controllers finished them (they're fed nothing more).
+    ///
+    /// `inputs` says what each controlled row is fed now, and becomes what it's fed next.
+    private func step(
+        _ inputTokens: MLXArray, cache: [KVCache], controllers: [BatchRowController?],
+        forced: inout [[Int]], inputs: inout [BatchRowInput?]
+    ) -> (MLXArray, MLXArray, [Int]?, Set<Int>) {
         let result = model(LMInput.Text(tokens: inputTokens), cache: cache, state: nil)
 
         // CRITICAL FIX: Synchronize all cache offsets after every model call
@@ -459,9 +559,66 @@ public class BatchGenerator {
 
         let logits = result.logits[0..., -1, 0...]
         let logprobs = logits - logSumExp(logits, axis: -1, keepDims: true)
-        let sampled = sampler.sample(logits: logprobs)
+        guard controllers.contains(where: { $0 != nil }) else {
+            return (sampler.sample(logits: logprobs), logprobs, nil, [])
+        }
 
-        return (sampled, logprobs)
+        // Rows without a controller sample all at once, as without controllers.
+        let sampled =
+            controllers.contains(where: { $0 == nil }) ? sampler.sample(logits: logprobs) : nil
+        asyncEval([logits, logprobs] + (sampled.map { [$0] } ?? []))
+
+        // While the GPU runs the step, each controller is told the token it's fed (computed before
+        // the step, so reading it doesn't wait for the step) and chooses the next.
+        var fed = [Int](repeating: 0, count: controllers.count)
+        var next: [MLXArray] = []
+        var finished = Set<Int>()
+        for (row, controller) in controllers.enumerated() {
+            guard let controller else {
+                next.append(sampled![row ..< (row + 1)])
+                continue
+            }
+            switch inputs[row] {
+            case .forced(let token)?:
+                fed[row] = token
+            case .chosen(let token)?:
+                // `item(Int.self)` reads the integer without a conversion, which would be an
+                // operation queued behind the step.
+                fed[row] = token.item(Int.self)
+                switch controller.didSample(token: fed[row]) {
+                case .continue(let forcing): forced[row] = forcing
+                case .finish: finished.insert(row)
+                }
+            case nil:
+                break  // a prompt's last token
+            }
+
+            var input: BatchRowInput? = nil
+            if finished.contains(row) {
+                // Fed nothing more: it leaves the batch after this step.
+            } else if !forced[row].isEmpty {
+                input = .forced(forced[row].removeFirst())
+            } else if let token = controller.sample(logits: logits[row ..< (row + 1)]) {
+                input = .chosen(token.reshaped(1).asType(.uint32))
+            } else {
+                finished.insert(row)
+            }
+            inputs[row] = input
+            switch input {
+            case .forced(let token)?: next.append(MLXArray([UInt32(token)]))
+            case .chosen(let token)?: next.append(token)
+            case nil: next.append(MLXArray([UInt32(0)]))
+            }
+        }
+        // The choices go right after the step, in their own evaluation: the next step reads them
+        // without waiting for anything queued after them.
+        let chosen = inputs.compactMap { input -> MLXArray? in
+            if case .chosen(let token)? = input { token } else { nil }
+        }
+        asyncEval(chosen)
+
+        // The sampler's own type (`argMax` gives uint32), so batches concatenate as before.
+        return (concatenated(next), logprobs, sampled == nil ? fed : nil, finished)
     }
 
     /// Get the maximum offset across all caches, recursing into CacheList sub-caches
@@ -523,9 +680,10 @@ public class BatchGenerator {
                 stats.generationTime += Date().timeIntervalSince(tic)
             }
 
-            let newBatch = try processPrompts(prompts)
+            let processed = try processPrompts(prompts)
             unprocessedPrompts.removeFirst(min(prefillBatchSize, unprocessedPrompts.count))
             promptProcessing = true
+            guard let newBatch = processed else { continue }
 
             if activeBatch == nil {
                 activeBatch = newBatch
@@ -541,9 +699,13 @@ public class BatchGenerator {
         }
 
         // Generate next tokens
-        let (nextY, nextLogprobs) = step(batch.y[0..., .newAxis], cache: batch.cache)
+        let (nextY, nextLogprobs, fed, finishedRows) = step(
+            batch.y[0..., .newAxis], cache: batch.cache, controllers: batch.controllers,
+            forced: &batch.forced, inputs: &batch.inputs)
 
-        let y = batch.y.asArray(Int.self)
+        // Controllers have read every fed token; reading `y` again would convert it, queued
+        // behind the step.
+        let y = fed ?? batch.y.asArray(Int.self)
         let toc = Date()
 
         if promptProcessing {
@@ -566,7 +728,16 @@ public class BatchGenerator {
             batch.numTokens[e] = newNumTok
 
             let finishReason: String?
-            if stopTokens.contains(token) {
+            if batch.controllers[e] != nil {
+                // The controller ends its row, not `stopTokens` or `maxTokens`. Its cache isn't
+                // extracted: the row's owner has what it needs from the controller.
+                if finishedRows.contains(e) {
+                    finishReason = "controller"
+                } else {
+                    finishReason = nil
+                    keepIdx.append(e)
+                }
+            } else if stopTokens.contains(token) {
                 finishReason = "stop"
                 cache = batch.extractCache(at: e)
             } else if newNumTok >= maxTok {

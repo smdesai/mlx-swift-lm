@@ -198,29 +198,7 @@ public enum GuidedGenerationLoop {
         var whitespaceTracker = WhitespaceRunTracker(whitespaceTokenIDs: whitespaceTokenIDs)
 
         // Pre-compute bias arrays used in the zone policy.
-        //
-        // eosPenalty: -10000 at each EOS/stop position. Used in the normal
-        // zone to prevent premature EOS at structurally incomplete states,
-        // and in the hard zone alongside closing token penalties.
-        //
-        // The EOS penalty is NOT applied in the soft zone. The grammar mask
-        // ensures structural validity (EOS only appears when JSON is
-        // structurally complete). Removing the penalty lets the model stop
-        // when output is structurally valid but semantically short, which
-        // is acceptable near the budget limit.
-        let eosPenalty: MLXArray? =
-            if let bias = closingBias {
-                {
-                    let biasLen = bias.shape[0]
-                    var penalty = [Float32](repeating: 0.0, count: biasLen)
-                    for eos in stopTokenIDs where eos >= 0 && eos < biasLen {
-                        penalty[eos] = -10000.0
-                    }
-                    return MLXArray(penalty)
-                }()
-            } else {
-                nil
-            }
+        let eosPenalty = Self.eosPenalty(closingBias: closingBias, stopTokenIDs: stopTokenIDs)
 
         let clock = ContinuousClock()
         let startInstant = clock.now
@@ -268,56 +246,11 @@ public enum GuidedGenerationLoop {
                 break
             }
 
-            // Zone policy for budget management:
-            //
-            //   Normal zone (tokenCount < maxTokens - completionReserve):
-            //     No bias. The grammar mask already gates EOS on
-            //     structural validity, so primitive schemas (e.g.
-            //     `{"type": "integer"}`, where the grammar allows EOS
-            //     after one digit) can stop naturally after one token,
-            //     without a bias layer on top.
-            //
-            //   Soft zone (completionReserve .. hardReserve tokens left):
-            //     Closing bias only (+200 EOS, +100 closing tokens). No EOS
-            //     penalty. The grammar mask ensures EOS only appears when JSON
-            //     is structurally valid, so removing the penalty lets the model
-            //     stop naturally. May produce shorter output for unbounded
-            //     schemas, which is acceptable this close to the budget.
-            //
-            //   Hard zone (hardReserve tokens left):
-            //     Penalize all non-closing tokens (-10000) AND EOS (-10000).
-            //     Forces the model to select closing tokens (}, ], ", digits)
-            //     that build up JSON structure. The grammar reaches a natural
-            //     stop state when JSON is complete. EOS is penalized because
-            //     the grammar may allow it at intermediate valid states before
-            //     all required fields are present.
-            //
-            // Only applied when the grammar's mask carries exclusions
-            // (`needsApply == true`). When false, the grammar is in an
-            // unconditional splice (all tokens forced by FF). Applying
-            // bias without a grammar mask can cause EOS selection before
-            // the grammar has accepted the output.
-            var activeBias: MLXArray? = nil
-            if mask.needsApply {
-                if let bias = closingBias {
-                    if hardReserve > 0 && tokenCount >= maxTokens - hardReserve {
-                        // Hard zone: force closing tokens, suppress everything else.
-                        var hardBias = which(bias .> 0, Float32(0.0), Float32(-10000.0))
-                        if let eosPenalty {
-                            hardBias = hardBias + eosPenalty
-                        }
-                        activeBias = hardBias
-                    } else if tokenCount >= maxTokens - completionReserve {
-                        // Soft zone: nudge toward closing tokens, no EOS penalty.
-                        activeBias = bias
-                    }
-                    // Normal zone: no bias. Grammar mask + natural EOS handle
-                    // termination. Intentionally leaves `activeBias == nil`.
-                }
-                if let wsBias = whitespaceBias, whitespaceTracker.isActive {
-                    activeBias = activeBias.map { $0 + wsBias } ?? wsBias
-                }
-            }
+            let activeBias = Self.zoneBias(
+                mask: mask, tokenCount: tokenCount, maxTokens: maxTokens,
+                completionReserve: completionReserve, hardReserve: hardReserve,
+                closingBias: closingBias, eosPenalty: eosPenalty,
+                whitespaceBias: whitespaceTracker.isActive ? whitespaceBias : nil)
             let token = applyMaskAndSample(
                 logits: logits,
                 maskArray: maskArray,
@@ -598,6 +531,85 @@ public enum GuidedGenerationLoop {
         return stopTokenIDs
     }
 
+    /// The EOS penalty of the zone policy (see `zoneBias`): -10000 at each EOS/stop position,
+    /// sized like `closingBias`; nil without one.
+    ///
+    /// Used in the hard zone alongside closing token penalties. It is NOT applied in the soft
+    /// zone: the grammar mask ensures structural validity (EOS only appears when JSON is
+    /// structurally complete), so leaving it out lets the model stop when output is structurally
+    /// valid but semantically short, which is acceptable near the budget limit.
+    static func eosPenalty(closingBias: MLXArray?, stopTokenIDs: Set<Int>) -> MLXArray? {
+        guard let bias = closingBias else { return nil }
+        let biasLen = bias.shape[0]
+        var penalty = [Float32](repeating: 0.0, count: biasLen)
+        for eos in stopTokenIDs where eos >= 0 && eos < biasLen {
+            penalty[eos] = -10000.0
+        }
+        return MLXArray(penalty)
+    }
+
+    /// The bias to sample the next token with, after `tokenCount` of `maxTokens` tokens.
+    ///
+    /// Zone policy for budget management:
+    ///
+    ///   Normal zone (tokenCount < maxTokens - completionReserve):
+    ///     No bias. The grammar mask already gates EOS on
+    ///     structural validity, so primitive schemas (e.g.
+    ///     `{"type": "integer"}`, where the grammar allows EOS
+    ///     after one digit) can stop naturally after one token,
+    ///     without a bias layer on top.
+    ///
+    ///   Soft zone (completionReserve .. hardReserve tokens left):
+    ///     Closing bias only (+200 EOS, +100 closing tokens). No EOS
+    ///     penalty. The grammar mask ensures EOS only appears when JSON
+    ///     is structurally valid, so removing the penalty lets the model
+    ///     stop naturally. May produce shorter output for unbounded
+    ///     schemas, which is acceptable this close to the budget.
+    ///
+    ///   Hard zone (hardReserve tokens left):
+    ///     Penalize all non-closing tokens (-10000) AND EOS (-10000).
+    ///     Forces the model to select closing tokens (}, ], ", digits)
+    ///     that build up JSON structure. The grammar reaches a natural
+    ///     stop state when JSON is complete. EOS is penalized because
+    ///     the grammar may allow it at intermediate valid states before
+    ///     all required fields are present.
+    ///
+    /// Only applied when the grammar's mask carries exclusions
+    /// (`needsApply == true`). When false, the grammar is in an
+    /// unconditional splice (all tokens forced by FF). Applying
+    /// bias without a grammar mask can cause EOS selection before
+    /// the grammar has accepted the output.
+    ///
+    /// `whitespaceBias` is added when given: the caller passes it only while its whitespace run
+    /// tracker is active.
+    static func zoneBias(
+        mask: MaskResult, tokenCount: Int, maxTokens: Int, completionReserve: Int,
+        hardReserve: Int, closingBias: MLXArray?, eosPenalty: MLXArray?,
+        whitespaceBias: MLXArray?
+    ) -> MLXArray? {
+        guard mask.needsApply else { return nil }
+        var activeBias: MLXArray? = nil
+        if let bias = closingBias {
+            if hardReserve > 0 && tokenCount >= maxTokens - hardReserve {
+                // Hard zone: force closing tokens, suppress everything else.
+                var hardBias = which(bias .> 0, Float32(0.0), Float32(-10000.0))
+                if let eosPenalty {
+                    hardBias = hardBias + eosPenalty
+                }
+                activeBias = hardBias
+            } else if tokenCount >= maxTokens - completionReserve {
+                // Soft zone: nudge toward closing tokens, no EOS penalty.
+                activeBias = bias
+            }
+            // Normal zone: no bias. Grammar mask + natural EOS handle
+            // termination. Intentionally leaves `activeBias == nil`.
+        }
+        if let wsBias = whitespaceBias {
+            activeBias = activeBias.map { $0 + wsBias } ?? wsBias
+        }
+        return activeBias
+    }
+
     /// Apply a *prebuilt* grammar mask and optional bias to logits, then argmax.
     ///
     /// The mask is built once per token in the eval loop's overlap window (see
@@ -617,8 +629,21 @@ public enum GuidedGenerationLoop {
         maskArray: MLXArray?,
         closingBias: MLXArray? = nil
     ) -> UInt32 {
-        // Extract last-position logits: [batch, seq, vocab] -> [vocab]
-        var logits = rawLogits[0..., -1, 0...]
+        // Extract last-position logits: [batch, seq, vocab] -> [batch, vocab]
+        maskedArgMax(
+            logits: rawLogits[0..., -1, 0...], maskArray: maskArray, closingBias: closingBias
+        ).item(UInt32.self)
+    }
+
+    /// `applyMaskAndSample`'s token, lazily, from last-position logits `[1, vocab]`: what a
+    /// batched row (`BatchedGuidedGeneration`) samples with, the same operations in the same
+    /// order.
+    static func maskedArgMax(
+        logits lastLogits: MLXArray,
+        maskArray: MLXArray?,
+        closingBias: MLXArray? = nil
+    ) -> MLXArray {
+        var logits = lastLogits
 
         if let maskArray {
             logits = logits + maskArray
@@ -642,8 +667,7 @@ public enum GuidedGenerationLoop {
         }
 
         // Grammar-constrained generation samples greedily by construction.
-        let sampled = argMax(logits, axis: -1)
-        return sampled.item(UInt32.self)
+        return argMax(logits, axis: -1)
     }
 
     /// Build the additive grammar-mask array for a freshly computed `MaskResult`,
