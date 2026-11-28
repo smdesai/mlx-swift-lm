@@ -114,10 +114,12 @@ struct BatchedPrefillTests {
     }
 
     private static func feed(
-        _ model: any LanguageModel, _ tokens: [Int], cache: [KVCache]
+        _ model: any LanguageModel, _ tokens: [Int], cache: [KVCache],
+        state: LMOutput.State? = nil
     ) -> MLXArray {
         let input = MLXArray(tokens.map(Int32.init)).reshaped(1, tokens.count)
-        return model(LMInput.Text(tokens: input), cache: cache, state: nil).logits[0..., -1, 0...]
+        return model(LMInput.Text(tokens: input), cache: cache, state: state).logits[
+            0..., -1, 0...]
     }
 
     /// A cache holding `prefix`, read alone, as a prompt snapshot is.
@@ -133,20 +135,22 @@ struct BatchedPrefillTests {
     }
 
     /// What `row` writes alone, decoded with the model's own cache: its choices and the logits
-    /// each came from.
-    private static func alone(_ model: any LanguageModel, _ row: Row, choices: Int) throws
-        -> ([Int], [MLXArray])
-    {
+    /// each came from. `state` is what the model continues a warm cache with, if it needs any.
+    private static func alone(
+        _ model: any LanguageModel, _ row: Row, choices: Int, state: LMOutput.State? = nil
+    ) throws -> ([Int], [MLXArray]) {
         let cache = try prefixCache(model, row.prefix)
-        if row.suffix.count > 1 { _ = feed(model, Array(row.suffix.dropLast()), cache: cache) }
-        var logits = feed(model, [row.suffix.last!], cache: cache)
+        if row.suffix.count > 1 {
+            _ = feed(model, Array(row.suffix.dropLast()), cache: cache, state: state)
+        }
+        var logits = feed(model, [row.suffix.last!], cache: cache, state: state)
         var chosen: [Int] = []
         var seen: [MLXArray] = []
         while true {
             seen.append(logits)
             chosen.append(argMax(logits, axis: -1).item(Int.self))
             if chosen.count == choices { return (chosen, seen) }
-            logits = feed(model, [chosen.last!], cache: cache)
+            logits = feed(model, [chosen.last!], cache: cache, state: state)
         }
     }
 
@@ -178,10 +182,10 @@ struct BatchedPrefillTests {
 
     private static func expectAlone(
         _ model: any LanguageModel, _ rows: [Row], _ recorders: [Recorder], choices: Int,
-        tolerance: Float, _ label: String
+        tolerance: Float, _ label: String, state: LMOutput.State? = nil
     ) throws {
         for (index, (row, recorder)) in zip(rows, recorders).enumerated() {
-            let (chosen, logits) = try alone(model, row, choices: choices)
+            let (chosen, logits) = try alone(model, row, choices: choices, state: state)
             #expect(recorder.chosen == chosen, "\(label): row \(index)")
             for (step, (got, expected)) in zip(recorder.logits, logits).enumerated() {
                 let drift = abs(got.asType(.float32) - expected.asType(.float32)).max().item(
@@ -329,8 +333,20 @@ struct BatchedPrefillTests {
         /// Whether `.togetherWhereSafe` pads its prompts: every cache is a plain attention cache.
         /// Otherwise each prompt is read alone and its row then joins the batch.
         let readsTogether: Bool
+        /// The state key of the M-RoPE delta an M-RoPE model needs to continue a warm cache
+        /// alone; a batch's rows of tokens alone are positioned without one.
+        var ropeDeltasKey: String? = nil
 
         var testDescription: String { modelType }
+
+        /// What a row of tokens alone continues its cache with: a rope delta of zero, as the
+        /// model's `prepare` gives a prompt without images.
+        var aloneState: LMOutput.State? {
+            guard let ropeDeltasKey else { return nil }
+            var state = LMOutput.State()
+            state[LMOutput.Key<MLXArray>(ropeDeltasKey)] = MLXArray(Int32(0))
+            return state
+        }
 
         /// Two layers, four heads of 16 over two KV heads, a vocabulary of 128 (the prompts here
         /// use tokens below 97); `keys` override these.
@@ -359,12 +375,13 @@ struct BatchedPrefillTests {
                 readsTogether: readsTogether)
         }
 
-        static func vlm(_ modelType: String, _ configuration: String, readsTogether: Bool = true)
-            -> Marked
-        {
+        static func vlm(
+            _ modelType: String, _ configuration: String, readsTogether: Bool = true,
+            ropeDeltasKey: String? = nil
+        ) -> Marked {
             Marked(
                 modelType: modelType, vlm: true, configuration: configuration,
-                readsTogether: readsTogether)
+                readsTogether: readsTogether, ropeDeltasKey: ropeDeltasKey)
         }
 
         func model() async throws -> any LanguageModel {
@@ -379,6 +396,9 @@ struct BatchedPrefillTests {
                 }
             }
             model.train(false)
+            // Weights a checkpoint replaces, in a dtype the GPU runs: Bitnet's weight scales
+            // start as float64, which only the CPU converts.
+            model.apply { $0.dtype == .float64 ? $0.asType(.float32, stream: .cpu) : $0 }
             eval(model)
             return model
         }
@@ -392,6 +412,26 @@ struct BatchedPrefillTests {
         "rope_traditional": false, "tie_word_embeddings": false, "image_token_id": 124,
         "video_token_id": 125, "vision_start_token_id": 126, "vision_end_token_id": 127,
         "vision_token_id": 123, "rope_scaling": {"type": "mrope", "mrope_section": [2, 3, 3]}
+        """
+
+    /// Qwen 3 VL's image tokens above the prompts' tokens, and its vision keys.
+    private static let qwen3VLTokensAndVision = """
+        "image_token_id": 124, "video_token_id": 125, "vision_start_token_id": 126,
+        "vision_end_token_id": 127, "vocab_size": 128,
+        "vision_config": {
+          "model_type": "qwen3_vl", "depth": 1, "hidden_size": 32, "intermediate_size": 64,
+          "out_hidden_size": 64, "num_heads": 2, "patch_size": 16, "spatial_merge_size": 2,
+          "temporal_patch_size": 2, "num_position_embeddings": 64,
+          "deepstack_visual_indexes": [0]
+        }
+        """
+
+    /// Qwen 3 VL's text keys.
+    private static let qwen3VLText = """
+        "hidden_size": 64, "num_hidden_layers": 2, "intermediate_size": 128,
+        "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16, "vocab_size": 128,
+        "max_position_embeddings": 4096, "rms_norm_eps": 1e-6, "rope_theta": 100000.0,
+        "rope_scaling": {"type": "default", "mrope_section": [4, 2, 2]}
         """
 
     /// Gemma 4's text keys: [sliding, sliding, full, sliding, sliding, full], the last two
@@ -409,6 +449,13 @@ struct BatchedPrefillTests {
 
     /// One case per model in MLXLLM's and MLXVLM's `BatchPositionedModels.swift`.
     static let marked: [Marked] = [
+        .llm(
+            "afmoe",
+            """
+            "moe_intermediate_size": 32, "num_experts": 4, "num_experts_per_tok": 2,
+            "num_shared_experts": 1, "num_dense_layers": 1, "sliding_window": 8,
+            "layer_types": ["sliding_attention", "full_attention"]
+            """),
         .llm("apertus"),
         .llm(
             "baichuan_m1",
@@ -416,8 +463,32 @@ struct BatchedPrefillTests {
             "sliding_window": 8, "sliding_window_layers": [1], "conv_window": 2,
             "num_swa_attention_heads": 4, "num_swa_key_value_heads": 2
             """, readsTogether: false),
+        .llm(
+            "bailing_moe",
+            """
+            "moe_intermediate_size": 32, "num_experts": 4, "num_shared_experts": 1,
+            "num_experts_per_tok": 2, "norm_topk_prob": true, "first_k_dense_replace": 1,
+            "use_bias": false, "use_qkv_bias": false, "use_qk_norm": true,
+            "partial_rotary_factor": 0.5, "moe_router_enable_expert_bias": false,
+            "routed_scaling_factor": 1.0, "score_function": "sigmoid", "n_group": 2,
+            "topk_group": 1
+            """),
+        .llm("bitnet"),
         .llm("cohere", #""logit_scale": 0.0625"#),
         .llm("deepseek_v2"),
+        .llm(
+            "deepseek_v3",
+            """
+            "moe_intermediate_size": 32, "n_routed_experts": 4, "n_shared_experts": 1,
+            "num_experts_per_tok": 2, "n_group": 2, "topk_group": 1, "norm_topk_prob": true,
+            "routed_scaling_factor": 1.0, "first_k_dense_replace": 1, "moe_layer_freq": 1,
+            "q_lora_rank": 16, "kv_lora_rank": 16, "qk_rope_head_dim": 8,
+            "qk_nope_head_dim": 8, "v_head_dim": 16, "attention_bias": false,
+            "rope_scaling": {
+              "type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32,
+              "beta_fast": 32.0, "beta_slow": 1.0, "mscale": 1.0, "mscale_all_dim": 1.0
+            }
+            """),
         .llm("dory", #""tie_word_embeddings": false"#),
         .llm("ernie4_5", #""use_bias": false"#),
         .llm("exaone4"),
@@ -431,9 +502,43 @@ struct BatchedPrefillTests {
         .llm(
             "gemma3_text",
             #""sliding_window": 8, "sliding_window_pattern": 2, "query_pre_attn_scalar": 16"#),
+        // [sliding, full, sliding, full], the last two KV-shared, window 8.
+        .llm(
+            "gemma3n",
+            """
+            "num_hidden_layers": 4, "rms_norm_eps": 1e-6, "num_kv_shared_layers": 2,
+            "vocab_size_per_layer_input": 128, "sliding_window": 8,
+            "rope_local_base_freq": 10000.0, "rope_theta": 1000000.0,
+            "final_logit_softcapping": 30.0,
+            "layer_types": [
+              "sliding_attention", "full_attention", "sliding_attention", "full_attention"
+            ],
+            "activation_sparsity_pattern": [0.95, 0.0, 0.0, 0.0],
+            "hidden_size_per_layer_input": 8, "altup_num_inputs": 4, "altup_coef_clip": 120.0,
+            "altup_correct_scale": true, "altup_active_idx": 0, "laurel_rank": 8
+            """),
         .llm("gemma4", gemma4Text),
         .llm("gemma4_text", gemma4Text),
         .llm("glm4", #""attention_bias": false, "partial_rotary_factor": 0.5"#),
+        .llm(
+            "glm4_moe",
+            """
+            "moe_intermediate_size": 32, "norm_topk_prob": true, "n_group": 2,
+            "topk_group": 1, "n_shared_experts": 1, "n_routed_experts": 4,
+            "routed_scaling_factor": 1.0, "num_experts_per_tok": 2,
+            "first_k_dense_replace": 1, "use_qk_norm": true, "attention_bias": false,
+            "partial_rotary_factor": 0.5
+            """),
+        .llm(
+            "glm4_moe_lite",
+            """
+            "moe_intermediate_size": 32, "n_shared_experts": 1, "n_routed_experts": 4,
+            "routed_scaling_factor": 1.0, "kv_lora_rank": 16, "q_lora_rank": 16,
+            "qk_rope_head_dim": 8, "qk_nope_head_dim": 8, "v_head_dim": 16,
+            "norm_topk_prob": true, "n_group": 2, "topk_group": 1, "num_experts_per_tok": 2,
+            "first_k_dense_replace": 1, "attention_bias": false, "partial_rotary_factor": 1.0,
+            "num_nextn_predict_layers": 0
+            """),
         .llm(
             "gpt_oss",
             """
@@ -456,9 +561,45 @@ struct BatchedPrefillTests {
             "num_hidden_layers": 4, "sliding_window": 8,
             "layer_types": ["conv", "full_attention", "conv", "sliding_attention"]
             """, readsTogether: false),
+        .llm(
+            "lille-130m",
+            #""block_size": 4096, "n_embd": 64, "n_head": 4, "n_kv_heads": 2, "n_layer": 2"#),
         .llm("llama"),
+        .llm(
+            "mellum",
+            """
+            "num_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 32,
+            "sliding_window": 8, "layer_types": ["sliding_attention", "full_attention"],
+            "mlp_layer_types": ["sparse", "dense"],
+            "rope_parameters": {
+              "full_attention": {
+                "rope_type": "yarn", "rope_theta": 500000.0, "factor": 4.0,
+                "original_max_position_embeddings": 32, "beta_fast": 32.0, "beta_slow": 1.0
+              },
+              "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0}
+            }
+            """),
         .llm("mimo"),
+        .llm(
+            "mimo_v2_flash",
+            """
+            "num_experts_per_tok": 2, "hybrid_layer_pattern": [1, 0], "moe_layer_freq": [0, 1],
+            "add_swa_attention_sink_bias": true, "add_full_attention_sink_bias": false,
+            "sliding_window_size": 8, "moe_intermediate_size": 32, "n_routed_experts": 4,
+            "n_shared_experts": 1, "routed_scaling_factor": 1.0, "topk_method": "noaux_tc",
+            "scoring_func": "sigmoid", "norm_topk_prob": true, "n_group": 1, "topk_group": 1,
+            "layernorm_epsilon": 1e-5, "swa_rope_theta": 10000.0,
+            "swa_num_attention_heads": 4, "swa_num_key_value_heads": 2, "v_head_dim": 16,
+            "swa_head_dim": 16, "swa_v_head_dim": 16, "partial_rotary_factor": 0.5
+            """),
         .llm("minicpm"),
+        .llm(
+            "minimax",
+            """
+            "intermediate_size": 32, "num_local_experts": 4, "num_experts_per_tok": 2,
+            "shared_intermediate_size": 32, "rotary_dim": 8, "scoring_func": "sigmoid",
+            "use_qk_norm": true
+            """),
         .llm(
             "mistral3",
             """
@@ -473,6 +614,7 @@ struct BatchedPrefillTests {
         .llm("olmo2"),
         .llm("olmo3", #""sliding_window": 8"#),
         .llm("olmoe", #""num_experts": 4, "num_experts_per_tok": 2"#),
+        .llm("openelm", #""model_dim": 64, "num_transformer_layers": 2, "ffn_dim_divisor": 8"#),
         .llm("phi", #""partial_rotary_factor": 0.5"#),
         .llm("phi3", #""original_max_position_embeddings": 4096"#),
         .llm(
@@ -545,6 +687,46 @@ struct BatchedPrefillTests {
               }
             }
             """),
+        .vlm(
+            "gemma4_unified",
+            """
+            {
+              "model_type": "gemma4_unified", "vocab_size": 128, "image_token_id": 124,
+              "audio_token_id": 125, "video_token_id": 126, "boi_token_id": 120,
+              "eoi_token_id": 121, "boa_token_id": 122, "eoa_token_id": 123,
+              "text_config": {
+                "model_type": "gemma4_unified_text", "hidden_size": 64, "num_hidden_layers": 2,
+                "intermediate_size": 128, "num_attention_heads": 2, "num_key_value_heads": 1,
+                "num_global_key_value_heads": 1, "head_dim": 16, "global_head_dim": 32,
+                "vocab_size": 128, "sliding_window": 8, "sliding_window_pattern": 2,
+                "use_double_wide_mlp": false,
+                "layer_types": ["sliding_attention", "full_attention"]
+              },
+              "vision_config": null, "audio_config": null
+            }
+            """),
+        .vlm(
+            "glm_ocr",
+            """
+            {
+              "model_type": "glm_ocr", "vocab_size": 128, "image_token_id": 124,
+              "video_token_id": 125, "image_start_token_id": 126, "hidden_size": 64,
+              "text_config": {
+                "hidden_size": 64, "num_hidden_layers": 2, "intermediate_size": 128,
+                "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+                "vocab_size": 128, "rms_norm_eps": 1e-5, "tie_word_embeddings": false,
+                "rope_parameters": {
+                  "mrope_section": [4, 2, 2], "rope_theta": 10000.0,
+                  "partial_rotary_factor": 1.0
+                }
+              },
+              "vision_config": {
+                "depth": 1, "hidden_size": 32, "intermediate_size": 64, "num_heads": 2,
+                "patch_size": 16, "out_hidden_size": 64, "spatial_merge_size": 2,
+                "temporal_patch_size": 2, "in_channels": 3, "rms_norm_eps": 1e-5
+              }
+            }
+            """, ropeDeltasKey: "glmocr.ropeDeltas"),
         .vlm(
             "idefics3",
             """
@@ -648,6 +830,44 @@ struct BatchedPrefillTests {
               }
             }
             """),
+        // [sliding, full], window 8.
+        .vlm(
+            "muse_glimmer",
+            """
+            {
+              "model_type": "muse_glimmer", "image_token_id": 124, "video_token_id": 125,
+              "out_hidden_size": 64, "projector_hidden_size": 32,
+              "text_config": {
+                "hidden_size": 32, "num_hidden_layers": 2, "num_attention_heads": 4,
+                "num_key_value_heads": 2, "head_dim": 8, "intermediate_size": 64,
+                "sliding_window": 8, "vocab_size": 128,
+                "rope_parameters": {"rope_theta": 500000.0}
+              },
+              "vision_config": {
+                "hidden_size": 16, "intermediate_size": 32, "num_attention_heads": 2,
+                "num_hidden_layers": 1, "patch_size": 14, "patch_temporal": 2, "merge_size": 2,
+                "pos_emb_height": 32, "pos_emb_width": 32
+              }
+            }
+            """),
+        .vlm(
+            "paligemma",
+            """
+            {
+              "model_type": "paligemma", "vocab_size": 128, "ignore_index": -100,
+              "image_token_index": 127, "hidden_size": 32, "pad_token_id": 126,
+              "text_config": {
+                "model_type": "gemma", "hidden_size": 32, "num_hidden_layers": 2,
+                "intermediate_size": 64, "num_attention_heads": 4, "num_key_value_heads": 2,
+                "vocab_size": 128
+              },
+              "vision_config": {
+                "model_type": "siglip_vision_model", "hidden_size": 16, "num_hidden_layers": 1,
+                "intermediate_size": 32, "num_attention_heads": 2, "patch_size": 2,
+                "projection_dim": 32, "image_size": 8
+              }
+            }
+            """),
         .vlm(
             "pixtral",
             """
@@ -692,6 +912,26 @@ struct BatchedPrefillTests {
               }
             }
             """),
+        .vlm(
+            "qwen3_vl",
+            """
+            {
+              "model_type": "qwen3_vl", \(qwen3VLTokensAndVision),
+              "text_config": {"model_type": "qwen3_vl", \(qwen3VLText)}
+            }
+            """, ropeDeltasKey: "qwen35vl.ropeDeltas"),
+        .vlm(
+            "qwen3_vl_moe",
+            """
+            {
+              "model_type": "qwen3_vl_moe", \(qwen3VLTokensAndVision),
+              "text_config": {
+                "model_type": "qwen3_vl_moe", \(qwen3VLText), "num_experts": 4,
+                "num_experts_per_tok": 2, "decoder_sparse_step": 1, "mlp_only_layers": [],
+                "moe_intermediate_size": 32, "shared_expert_intermediate_size": 32
+              }
+            }
+            """, ropeDeltasKey: "qwen3VLMoE.ropeDeltas"),
     ]
 
     /// Every model marked ``BatchPositionedModel``, tiny and on the GPU: rows read together, or
@@ -708,7 +948,7 @@ struct BatchedPrefillTests {
             #expect(reads == expected, "\(marked.modelType) \(label): reads \(reads)")
             try Self.expectAlone(
                 model, rows, recorders, choices: 5, tolerance: 1e-3,
-                "\(marked.modelType) \(label)")
+                "\(marked.modelType) \(label)", state: marked.aloneState)
         }
     }
 }

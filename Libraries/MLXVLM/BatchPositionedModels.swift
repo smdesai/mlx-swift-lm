@@ -11,10 +11,16 @@ import MLXLMCommon
 extension FastVLM: BatchPositionedModel {}
 extension Gemma3: BatchPositionedModel {}
 extension Gemma4: BatchPositionedModel {}
+extension Gemma4Unified: BatchPositionedModel {}
+extension GlmOcr: BatchPositionedModel {}
 extension Idefics3: BatchPositionedModel {}
 extension LFM2VL: BatchPositionedModel {}
 extension LFM3Omni: BatchPositionedModel {}
 extension Mistral3VLM: BatchPositionedModel {}
+extension MuseGlimmer: BatchPositionedModel {}
+extension PaliGemma: BatchPositionedModel {}
 extension PixtralVLM: BatchPositionedModel {}
 extension Qwen25VL: BatchPositionedModel {}
 extension Qwen2VL: BatchPositionedModel {}
+extension Qwen3VL: BatchPositionedModel {}
+extension Qwen3VLMoE: BatchPositionedModel {}
