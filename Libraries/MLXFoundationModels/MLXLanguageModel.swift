@@ -338,17 +338,27 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     /// the model idle and nothing else arriving within `companionWait` runs alone, as without
     /// batching, prompt reuse included. Covered as rows: unconstrained text, typed answers, and
     /// required tool calls, for prompts of tokens alone; anything else (allowed tool calls,
-    /// reasoning, media) runs alone between the batch's steps.
+    /// reasoning, media) runs alone between the batch's steps. Only a model that positions each
+    /// row by its own offset (`BatchPositionedModel`) is batched; any other runs every request
+    /// alone.
     public struct Batching: Sendable, Equatable {
         /// Most requests generating at once; others wait for a row to finish.
         public var maxRows: Int
         /// How long a request that finds the model idle waits for others to join it.
         public var companionWait: Duration
+        /// Whether rows that join together have their prompts read as one padded batch, where the
+        /// model and caches allow (`BatchGenerator.PromptReading.togetherWhereSafe`); false reads
+        /// each prompt alone before its row joins.
+        public var readsPromptsTogether: Bool
 
-        public init(maxRows: Int = 4, companionWait: Duration = .milliseconds(20)) {
+        public init(
+            maxRows: Int = 4, companionWait: Duration = .milliseconds(20),
+            readsPromptsTogether: Bool = true
+        ) {
             precondition(maxRows > 0, "a batch has at least one row")
             self.maxRows = maxRows
             self.companionWait = companionWait
+            self.readsPromptsTogether = readsPromptsTogether
         }
     }
 

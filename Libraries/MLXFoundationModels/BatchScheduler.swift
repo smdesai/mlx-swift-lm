@@ -24,9 +24,12 @@ final class BatchScheduler: @unchecked Sendable {
     /// The schedulers with a driver, by container; one leaves when it has nothing left to run.
     nonisolated(unsafe) private static var running: [ObjectIdentifier: BatchScheduler] = [:]
     nonisolated(unsafe) private static var addedRows = 0
+    nonisolated(unsafe) private static var groupedReads = 0
 
     /// How many rows have joined a batch, in this process. Internal test seam.
     static var rowsAdded: Int { lock.withLock { addedRows } }
+    /// How many prompts were read in a batch with others, in this process. Internal test seam.
+    static var promptsReadTogether: Int { lock.withLock { groupedReads } }
 
     private let batching: MLXLanguageModel.Batching
     private let prefillStepSize: Int
@@ -35,6 +38,8 @@ final class BatchScheduler: @unchecked Sendable {
 
     // The driver's, and a turn's while the driver waits for it.
     private var generator: BatchGenerator?
+    /// How many of `generator`'s prompt reads `promptsReadTogether` has counted.
+    private var countedReads = 0
     private var rows: [Row] = []
 
     private struct Row {
@@ -90,14 +95,17 @@ final class BatchScheduler: @unchecked Sendable {
     /// Lends the context to each waiting request in turn, and steps the batch between turns,
     /// until nothing is waiting or generating.
     private func drive(_ context: ModelContext, id: ObjectIdentifier) async {
+        // A row of a batch is padded: a model that rotates every row by the batch's one offset
+        // would put its tokens at the wrong positions, so such a model runs each request alone.
+        let positionsRows = context.model is BatchPositionedModel
         while true {
             let next: CheckedContinuation<Turn, Never>? = Self.lock.withLock {
                 guard !waiting.isEmpty, rows.count < batching.maxRows else { return nil }
                 return waiting.removeFirst()
             }
             if let next {
-                var batched = !rows.isEmpty || hasWaiting
-                if !batched {
+                var batched = positionsRows && (!rows.isEmpty || hasWaiting)
+                if positionsRows, !batched {
                     // Alone so far: give others a moment to arrive before running it as without
                     // batching.
                     let deadline = ContinuousClock.now + batching.companionWait
@@ -117,6 +125,7 @@ final class BatchScheduler: @unchecked Sendable {
             }
             if rows.isEmpty {
                 generator = nil
+                countedReads = 0
                 let done = Self.lock.withLock {
                     guard waiting.isEmpty else { return false }
                     Self.running[id] = nil
@@ -136,9 +145,15 @@ final class BatchScheduler: @unchecked Sendable {
     private func step() {
         do {
             _ = try generator?.next()
+            if let reads = generator?.promptGroupSizes, reads.count > countedReads {
+                let together = reads[countedReads...].filter { $0 > 1 }.reduce(0, +)
+                countedReads = reads.count
+                Self.lock.withLock { Self.groupedReads += together }
+            }
         } catch {
             // What the batch holds is unknown after a failed step: end every row with the error.
             generator = nil
+            countedReads = 0
             for row in rows { row.finish(error) }
             rows.removeAll()
             return
@@ -157,11 +172,17 @@ final class BatchScheduler: @unchecked Sendable {
     ) throws {
         let generator =
             self.generator
-            ?? BatchGenerator(
-                model: model, completionBatchSize: batching.maxRows,
+            ?? (batching.readsPromptsTogether
+                // Prompts added in the same pause are read together where padding them is safe.
+                ? BatchGenerator(
+                    model: model, completionBatchSize: batching.maxRows,
+                    prefillBatchSize: batching.maxRows, prefillStepSize: prefillStepSize,
+                    promptReading: .togetherWhereSafe)
                 // One prompt read at a time: no padding while reading, and a row's cache is one
                 // `GuidedGenerationLoop.run` would read.
-                prefillBatchSize: 1, prefillStepSize: prefillStepSize)
+                : BatchGenerator(
+                    model: model, completionBatchSize: batching.maxRows,
+                    prefillBatchSize: 1, prefillStepSize: prefillStepSize))
         self.generator = generator
         try generator.insert(prompts: [prompt], caches: [caches], controllers: [controller])
         rows.append(row)

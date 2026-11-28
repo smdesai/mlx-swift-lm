@@ -130,7 +130,8 @@ let results = try BatchedGuidedGeneration.run(
 
 Prompts are read in full (no `PromptCacheStore`), without KV-cache quantization or media.
 `MLXLanguageModel`'s `batching` adds rows to a running batch as requests arrive, and those rows
-continue from, and keep, prompt snapshots.
+continue from, and keep, prompt snapshots; rows that join together have their prompts read as one
+batch.
 
 ## Why it is bundled this way
 

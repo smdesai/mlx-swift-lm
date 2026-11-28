@@ -81,6 +81,16 @@ public enum BatchRowDecision: Equatable, Sendable {
     case finish
 }
 
+// MARK: - Per-Row Positions
+
+/// A model that rotates each row of a batch by that row's own position (``KVCache/ropeOffset``,
+/// per row for a ``BatchPositionedKVCache``), not by the batch cache's one `offset`.
+///
+/// A padded row sits at a column other than its position, so only such a model reads and writes
+/// padded rows correctly. ``BatchGenerator/PromptReading/togetherWhereSafe`` reads prompts
+/// together only for these models, and `MLXLanguageModel`'s batching batches only these.
+public protocol BatchPositionedModel: LanguageModel {}
+
 /// What a controlled row is fed in the coming step.
 enum BatchRowInput {
     /// A forced token.
@@ -244,6 +254,18 @@ public class BatchGenerator {
         public let promptCache: [KVCache]?
     }
 
+    /// How ``next()`` reads the prompts waiting to join the batch.
+    public enum PromptReading: Sendable, Equatable {
+        /// `prefillBatchSize` prompts at a time, once that many rows are free, as one batch padded
+        /// to the longest (mlx-lm's rule).
+        case fixedGroups
+        /// Every waiting prompt that has a free row, at once, where the model and the prompts'
+        /// caches allow it, else each alone: what new prompts share read once, then prompts within
+        /// `prefillPaddingLimit` tokens of each other as one batch (up to `prefillBatchSize`). See
+        /// `readSharedPrefixes(_:)` and `readGroups(_:)`.
+        case togetherWhereSafe
+    }
+
     private typealias Prompt = (
         uid: Int, tokens: [Int], maxTokens: Int, cache: [KVCache], controller: BatchRowController?
     )
@@ -259,6 +281,19 @@ public class BatchGenerator {
     public var prefillBatchSize: Int
     public var prefillStepSize: Int
 
+    public let promptReading: PromptReading
+    /// With `.togetherWhereSafe`, the most padding a prompt read in a batch gets: prompts whose
+    /// lengths differ by more are read apart.
+    public var prefillPaddingLimit: Int = 64
+    /// With `.togetherWhereSafe`, how many leading tokens new prompts must share to have them read
+    /// once for all (`readSharedPrefixes(_:)`).
+    public var sharedPrefixMinimum: Int = 64
+
+    /// How many prompts each prefill read together, in order. Test seam.
+    package private(set) var promptGroupSizes: [Int] = []
+    /// The length of each shared prefix read once for several prompts, in order. Test seam.
+    package private(set) var sharedPrefixLengths: [Int] = []
+
     private var uidCount: Int = 0
     private var activeBatch: Batch?
     private var stats = BatchStats()
@@ -270,7 +305,8 @@ public class BatchGenerator {
         sampler: LogitSampler? = nil,
         completionBatchSize: Int = 32,
         prefillBatchSize: Int = 8,
-        prefillStepSize: Int = 2048
+        prefillStepSize: Int = 2048,
+        promptReading: PromptReading = .fixedGroups
     ) {
         self.model = model
         self.maxTokens = maxTokens
@@ -279,6 +315,7 @@ public class BatchGenerator {
         self.prefillBatchSize = prefillBatchSize
         self.completionBatchSize = max(completionBatchSize, prefillBatchSize)
         self.prefillStepSize = prefillStepSize
+        self.promptReading = promptReading
         self.unprocessedPrompts = []
     }
 
@@ -325,6 +362,122 @@ public class BatchGenerator {
 
     private func cacheLength(_ cache: [KVCache]) -> Int {
         maxCacheOffset(cache)
+    }
+
+    // MARK: Reading prompts together
+
+    /// `prompts` in the groups `.togetherWhereSafe` reads, each as one batch (`processPrompts`).
+    ///
+    /// A batch reads its prompts' new tokens in the same columns. New prompts are left-padded to
+    /// the longest. A prompt that continues a cached prefix can't be: padding would sit between
+    /// its prefix and its new tokens, where nothing masks it. So with cached prefixes the batch
+    /// lines the new tokens up at their start, right-pads them, and then moves each row's padding
+    /// to its left (`BatchKVCache.finalize`, `BatchRotatingKVCache.finalize`); caches of different
+    /// lengths are left-padded when merged. Rows sorted by length share a batch when they're within
+    /// `prefillPaddingLimit` tokens of the shortest, so no row is padded by more.
+    ///
+    /// A prompt is read alone, as `.fixedGroups` with a `prefillBatchSize` of 1 would, when padding
+    /// it isn't safe:
+    /// - the model doesn't position each row by its own offset (not a ``BatchPositionedModel``):
+    ///   it would rotate a padded row's tokens to the wrong positions;
+    /// - or its caches aren't all plain attention caches (`padsAsBatchRow(_:)`).
+    private func readGroups(_ prompts: [Prompt]) -> [[Prompt]] {
+        guard model is BatchPositionedModel else { return prompts.map { [$0] } }
+        var groups = prompts.filter { !padsAsBatchRow($0.cache) }.map { [$0] }
+        var group: [Prompt] = []
+        for prompt in prompts.filter({ padsAsBatchRow($0.cache) }).sorted(by: {
+            $0.tokens.count < $1.tokens.count
+        }) {
+            if let shortest = group.first,
+                group.count == prefillBatchSize
+                    || prompt.tokens.count - shortest.tokens.count > prefillPaddingLimit
+                    || !windowsMatch(shortest.cache, prompt.cache)
+            {
+                groups.append(group)
+                group = []
+            }
+            group.append(prompt)
+        }
+        if !group.isEmpty { groups.append(group) }
+        return groups
+    }
+
+    /// Whether a prompt with `cache` can be padded as a batch row: every layer is a plain attention
+    /// cache, `KVCacheSimple` or a `RotatingKVCache` without kept or rewind tokens, which a batch
+    /// pads and merges. Recurrent and convolution state (`ArraysCache`) has no padding mask while
+    /// a prompt is read, and quantized, chunked or nested caches have no batch form here.
+    private func padsAsBatchRow(_ cache: [KVCache]) -> Bool {
+        cache.allSatisfy { layer in
+            if ObjectIdentifier(type(of: layer)) == ObjectIdentifier(KVCacheSimple.self) {
+                return true
+            }
+            guard ObjectIdentifier(type(of: layer)) == ObjectIdentifier(RotatingKVCache.self),
+                let rotating = layer as? RotatingKVCache
+            else { return false }
+            return rotating.preservedPrefixTokens == 0 && rotating.rewindCapacity == 0
+        }
+    }
+
+    /// New prompts that start with the same `sharedPrefixMinimum` or more tokens, such as several
+    /// requests to one agent (its instructions and tools), have what they share read once, alone:
+    /// each then continues from its own copy of that cache, as a prompt continuing a snapshot
+    /// does, so `readGroups(_:)` groups them by what's left. Each keeps at least its last token.
+    private func readSharedPrefixes(_ prompts: [Prompt]) throws -> [Prompt] {
+        guard model is BatchPositionedModel, prompts.count > 1 else { return prompts }
+        var prompts = prompts
+        // Each family's prompts share at least `sharedPrefixMinimum` tokens with its first.
+        var families: [[Int]] = []
+        for (index, prompt) in prompts.enumerated()
+        where cacheLength(prompt.cache) == 0 && padsAsBatchRow(prompt.cache) {
+            if let family = families.firstIndex(where: {
+                $0.count < prefillBatchSize
+                    && Self.sharedLength(prompts[$0[0]].tokens, prompt.tokens)
+                        >= sharedPrefixMinimum
+            }) {
+                families[family].append(index)
+            } else {
+                families.append([index])
+            }
+        }
+        for family in families where family.count > 1 {
+            let first = prompts[family[0]].tokens
+            let shared = family.dropFirst().reduce(first.count - 1) {
+                min($0, Self.sharedLength(first, prompts[$1].tokens), prompts[$1].tokens.count - 1)
+            }
+            guard shared >= sharedPrefixMinimum else { continue }
+            let cache = try model.newCache(parameters: nil)
+            let chunkLength =
+                PrefillParameters(stepSize: prefillStepSize).chunkLength(forChunking: shared)
+                ?? shared
+            var start = 0
+            while start < shared {
+                let end = min(shared, start + chunkLength)
+                let chunk = MLXArray(first[start ..< end].map(Int32.init)).reshaped(1, end - start)
+                _ = model(LMInput.Text(tokens: chunk), cache: cache, state: nil)
+                eval(cache.flatMap { $0.innerState() })
+                Memory.clearCache()
+                start = end
+            }
+            stats.promptTokens += shared
+            sharedPrefixLengths.append(shared)
+            for index in family {
+                prompts[index].cache = cache.map { $0.copy() }
+                prompts[index].tokens = Array(prompts[index].tokens[shared...])
+            }
+        }
+        return prompts
+    }
+
+    private static func sharedLength(_ a: [Int], _ b: [Int]) -> Int {
+        var length = 0
+        let limit = min(a.count, b.count)
+        while length < limit, a[length] == b[length] { length += 1 }
+        return length
+    }
+
+    /// Whether two prompts' rotating layers have the same windows, as merging them needs.
+    private func windowsMatch(_ a: [KVCache], _ b: [KVCache]) -> Bool {
+        a.count == b.count && zip(a, b).allSatisfy { $0.maxSize == $1.maxSize }
     }
 
     /// Remove prompts by UID
@@ -388,6 +541,7 @@ public class BatchGenerator {
     /// Prefills `prompts` and chooses each one's first token. Nil when every row's controller
     /// finished it at that first choice.
     private func processPrompts(_ prompts: [Prompt]) throws -> Batch? {
+        promptGroupSizes.append(prompts.count)
         let uids = prompts.map { $0.uid }
         let inputs = prompts.map { $0.tokens }
         let maxTokens = prompts.map { $0.maxTokens }
@@ -403,10 +557,16 @@ public class BatchGenerator {
         stats.promptTokens += lengths.reduce(0, +)
 
         // The chunks a single sequence's prefill reads (`PrefillParameters.forEachChunk`): equal ones,
-        // so a row's cache is computed as a request alone computes its own.
+        // so a row's cache is computed as a request alone computes its own. Read together, the rows
+        // share `prefillStepSize`: a forward pass holds no more tokens than one prompt's alone, so
+        // memory stays as it is for one (512 tokens a row took 0.45 GB more for four ~950-token
+        // Gemma 4 prompts on a Mac).
+        let stepSize =
+            promptReading == .togetherWhereSafe
+            ? max(1, prefillStepSize / prompts.count) : prefillStepSize
         let chunkLength =
-            PrefillParameters(stepSize: prefillStepSize).chunkLength(forChunking: maxLength - 1)
-            ?? prefillStepSize
+            PrefillParameters(stepSize: stepSize).chunkLength(forChunking: maxLength - 1)
+            ?? stepSize
 
         var promptCache: [KVCache]
         var inputTokens: MLXArray
@@ -686,8 +846,29 @@ public class BatchGenerator {
         let numActive = activeBatch?.count ?? 0
         var numToAdd = completionBatchSize - numActive
 
+        if promptReading == .togetherWhereSafe, numToAdd > 0, !unprocessedPrompts.isEmpty {
+            if let batch = activeBatch {
+                eval(batch.y, batch.logprobs)
+                stats.generationTime += Date().timeIntervalSince(tic)
+            }
+            let waiting = try readSharedPrefixes(Array(unprocessedPrompts.prefix(numToAdd)))
+            for group in readGroups(waiting) {
+                let processed = try processPrompts(group)
+                let read = Set(group.map(\.uid))
+                unprocessedPrompts.removeAll { read.contains($0.uid) }
+                promptProcessing = true
+                guard let newBatch = processed else { continue }
+                if activeBatch == nil {
+                    activeBatch = newBatch
+                } else {
+                    activeBatch!.extend(newBatch)
+                }
+            }
+            numToAdd = 0
+        }
+
         // Process new prompts if we have capacity
-        while numToAdd >= prefillBatchSize {
+        while promptReading == .fixedGroups, numToAdd >= prefillBatchSize {
             let prompts = Array(unprocessedPrompts.prefix(prefillBatchSize))
 
             // Check current batch state (not stale numActive) when prompts are exhausted

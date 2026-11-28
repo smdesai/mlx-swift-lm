@@ -2128,11 +2128,16 @@ public class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache {
     }
 
     public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
-        if keys.dim(2) == 1 {
+        if keys.dim(2) == 1 && !concatenates(n: 1) {
             return updateInPlace(keys: keys, values: values)
         }
         return updateConcat(keys: keys, values: values)
     }
+
+    /// Whether `n` new tokens are appended in temporal order rather than written into the ring:
+    /// a prompt's chunks, and a one-token chunk of a right-padded prefill too, whose padding only
+    /// `updateConcat` moves.
+    private func concatenates(n: Int) -> Bool { n > 1 || lengths != nil }
 
     public override var offset: Int {
         get { min(internalOffset, maxCacheSize) }
@@ -2298,12 +2303,12 @@ public class BatchRotatingKVCache: BaseKVCache, BatchPositionedKVCache {
         mask = mask & (linds .< rinds + actualWindowSize)
 
         var adjustedLeftPadding = leftPadding
-        let trimSize = idx - maxCacheSize + (n > 1 ? 1 : 0)
+        let trimSize = idx - maxCacheSize + (concatenates(n: n) ? 1 : 0)
         if trimSize > 0 {
             adjustedLeftPadding = adjustedLeftPadding - Int32(trimSize)
         }
 
-        let isRotated = n == 1 && (rotated || idx >= maxCacheSize)
+        let isRotated = !concatenates(n: n) && (rotated || idx >= maxCacheSize)
         if isRotated {
             adjustedLeftPadding = adjustedLeftPadding - 1
         }

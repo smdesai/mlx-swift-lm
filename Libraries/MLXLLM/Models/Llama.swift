@@ -377,3 +377,6 @@ extension LlamaModel {
         return nil
     }
 }
+
+// Attention rotates by each row's `cache.ropeOffset`, so a batch can pad its rows.
+extension LlamaModel: BatchPositionedModel {}

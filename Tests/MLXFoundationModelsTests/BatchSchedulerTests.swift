@@ -16,7 +16,8 @@ import Testing
 /// Concurrent `LanguageModelSession` requests with batching on write, with greedy settings, what
 /// the same requests write one after another without it: plain text, typed answers, and an
 /// agent-like exchange of required tool calls (prompt, call, result, call), whose second request
-/// continues from its first prompt's snapshot. On a tiny random model, so no download.
+/// continues from its first prompt's snapshot. Prompts that arrive together are read as one batch
+/// (`readsPromptsTogether`) or one at a time. On a tiny random model, so no download.
 @Suite(.serialized)
 struct BatchSchedulerTests {
 
@@ -30,8 +31,10 @@ struct BatchSchedulerTests {
         "Who owns hiring?",
     ]
 
-    @Test(arguments: Kind.allCases)
-    func concurrentRequestsWriteWhatTheyWriteOneAfterAnother(kind: Kind) async throws {
+    @Test(arguments: Kind.allCases, [true, false])
+    func concurrentRequestsWriteWhatTheyWriteOneAfterAnother(kind: Kind, together: Bool)
+        async throws
+    {
         guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
         let tiny = TinyByteModel()
         eval(tiny)
@@ -44,8 +47,10 @@ struct BatchSchedulerTests {
 
         let batched = Self.model(
             tiny, id: "test/batch-on-\(UUID().uuidString)",
-            batching: .init(maxRows: 4, companionWait: .milliseconds(200)))
+            batching: .init(
+                maxRows: 4, companionWait: .milliseconds(200), readsPromptsTogether: together))
         let rowsBefore = BatchScheduler.rowsAdded
+        let readTogetherBefore = BatchScheduler.promptsReadTogether
         let got = try await withThrowingTaskGroup(of: (Int, String).self) { group in
             for (index, question) in Self.questions.enumerated() {
                 group.addTask { (index, try await Self.run(kind, question, on: batched)) }
@@ -69,6 +74,43 @@ struct BatchSchedulerTests {
         } else {
             #expect(rows == Self.questions.count)
         }
+        // The first requests arrive together, so their prompts are read as one batch, or apart.
+        let readTogether = BatchScheduler.promptsReadTogether - readTogetherBefore
+        if together {
+            #expect(readTogether >= Self.questions.count)
+        } else {
+            #expect(readTogether == 0)
+        }
+        await alone.evict()
+        await batched.evict()
+    }
+
+    /// A model that doesn't position each row by its own offset runs every request alone, as
+    /// without batching: a batch's rows are padded.
+    @Test
+    func aModelWithoutRowPositionsRunsEachRequestAlone() async throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let tiny = TinyByteModel()
+        eval(tiny)
+        let alone = Self.model(tiny, id: "test/batch-off-\(UUID().uuidString)", batching: nil)
+        var expected: [String] = []
+        for question in Self.questions {
+            expected.append(try await Self.run(.typed, question, on: alone))
+        }
+        let batched = Self.model(
+            UnpositionedTinyModel(tiny), id: "test/batch-on-\(UUID().uuidString)",
+            batching: .init(maxRows: 4, companionWait: .milliseconds(200)))
+        let rowsBefore = BatchScheduler.rowsAdded
+        let got = try await withThrowingTaskGroup(of: (Int, String).self) { group in
+            for (index, question) in Self.questions.enumerated() {
+                group.addTask { (index, try await Self.run(.typed, question, on: batched)) }
+            }
+            var got = Array(repeating: "", count: Self.questions.count)
+            for try await (index, outcome) in group { got[index] = outcome }
+            return got
+        }
+        #expect(got == expected)
+        #expect(BatchScheduler.rowsAdded == rowsBefore)
         await alone.evict()
         await batched.evict()
     }
@@ -176,7 +218,7 @@ struct BatchSchedulerTests {
 
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     private static func model(
-        _ tiny: TinyByteModel, id: String, batching: MLXLanguageModel.Batching?
+        _ tiny: any MLXLMCommon.LanguageModel, id: String, batching: MLXLanguageModel.Batching?
     ) -> MLXLanguageModel {
         let loaded = ModelContainer(
             context: ModelContext(
@@ -319,6 +361,33 @@ private final class TinyByteModel: Module, MLXLMCommon.LanguageModel {
             h = layer(h, mask: mask, cache: cache?[i])
         }
         return LMOutput(logits: head(norm(h)))
+    }
+}
+
+// Each block rotates by its row's own `cache.ropeOffset`.
+extension TinyByteModel: BatchPositionedModel {}
+
+/// `TinyByteModel` without ``BatchPositionedModel``, as a model that rotates every row by the
+/// batch cache's one offset is treated.
+private final class UnpositionedTinyModel: Module, MLXLMCommon.LanguageModel {
+    let inner: TinyByteModel
+
+    init(_ inner: TinyByteModel) { self.inner = inner }
+
+    func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        try inner.prepare(input, cache: cache, state: state, prefill: prefill)
+    }
+
+    func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+        try inner.newCache(parameters: parameters)
+    }
+
+    func callAsFunction(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) -> LMOutput {
+        inner(input, cache: cache, state: state)
     }
 }
 

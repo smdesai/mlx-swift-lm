@@ -2885,3 +2885,6 @@ extension Gemma4Unified {
 
     public var reasoningConfig: ReasoningConfig? { .gemma4 }
 }
+
+// Attention rotates by each row's `cache.ropeOffset`, so a batch can pad its rows.
+extension Gemma4: BatchPositionedModel {}

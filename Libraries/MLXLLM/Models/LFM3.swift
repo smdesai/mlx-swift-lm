@@ -108,3 +108,6 @@ extension LFM3Model {
     /// the thinking block.
     public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
 }
+
+// Attention rotates by each row's `cache.ropeOffset`, so a batch can pad its rows.
+extension LFM3Model: BatchPositionedModel {}
