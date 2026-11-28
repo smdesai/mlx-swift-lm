@@ -317,4 +317,398 @@ struct BatchedPrefillTests {
             }
         }
     }
+
+    // MARK: - Every positioned model
+
+    /// A tiny model of a registered type, for `markedModelsWriteWhatTheyWriteAlone`.
+    struct Marked: Sendable, CustomTestStringConvertible {
+        let modelType: String
+        let vlm: Bool
+        /// The whole configuration.
+        let configuration: String
+        /// Whether `.togetherWhereSafe` pads its prompts: every cache is a plain attention cache.
+        /// Otherwise each prompt is read alone and its row then joins the batch.
+        let readsTogether: Bool
+
+        var testDescription: String { modelType }
+
+        /// Two layers, four heads of 16 over two KV heads, a vocabulary of 128 (the prompts here
+        /// use tokens below 97); `keys` override these.
+        static func llm(_ modelType: String, _ keys: String = "", readsTogether: Bool = true)
+            -> Marked
+        {
+            let base = """
+                {
+                  "hidden_size": 64, "num_hidden_layers": 2, "intermediate_size": 128,
+                  "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+                  "vocab_size": 128, "rms_norm_eps": 1e-5, "layer_norm_eps": 1e-5,
+                  "norm_eps": 1e-5, "rope_theta": 10000.0, "max_position_embeddings": 4096,
+                  "tie_word_embeddings": true
+                }
+                """
+            func object(_ json: String) -> [String: Any] {
+                (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
+            }
+            var configuration = object(base)
+            configuration["model_type"] = modelType
+            configuration.merge(object("{\(keys)}")) { $1 }
+            let data = try! JSONSerialization.data(withJSONObject: configuration)
+            return Marked(
+                modelType: modelType, vlm: false,
+                configuration: String(decoding: data, as: UTF8.self),
+                readsTogether: readsTogether)
+        }
+
+        static func vlm(_ modelType: String, _ configuration: String, readsTogether: Bool = true)
+            -> Marked
+        {
+            Marked(
+                modelType: modelType, vlm: true, configuration: configuration,
+                readsTogether: readsTogether)
+        }
+
+        func model() async throws -> any LanguageModel {
+            let data = Data(configuration.utf8)
+            let model = try await withRandomState(MLXRandom.RandomState(seed: 7)) {
+                if vlm {
+                    try await VLMTypeRegistry.shared.createModel(
+                        configuration: data, modelType: modelType)
+                } else {
+                    try await LLMTypeRegistry.shared.createModel(
+                        configuration: data, modelType: modelType)
+                }
+            }
+            model.train(false)
+            eval(model)
+            return model
+        }
+    }
+
+    /// Qwen 2 / 2.5 VL's text keys, image tokens above the prompts' tokens.
+    private static let qwenVLText = """
+        "hidden_size": 64, "num_hidden_layers": 2, "intermediate_size": 128,
+        "num_attention_heads": 4, "num_key_value_heads": 2, "rms_norm_eps": 1e-6,
+        "vocab_size": 128, "max_position_embeddings": 4096, "rope_theta": 1000000.0,
+        "rope_traditional": false, "tie_word_embeddings": false, "image_token_id": 124,
+        "video_token_id": 125, "vision_start_token_id": 126, "vision_end_token_id": 127,
+        "vision_token_id": 123, "rope_scaling": {"type": "mrope", "mrope_section": [2, 3, 3]}
+        """
+
+    /// Gemma 4's text keys: [sliding, sliding, full, sliding, sliding, full], the last two
+    /// KV-shared, window 8, and the norm epsilon its fused decode path requires.
+    private static let gemma4Text = """
+        "rms_norm_eps": 1e-6, "num_hidden_layers": 6, "num_attention_heads": 2, "num_key_value_heads": 1,
+        "head_dim": 16, "global_head_dim": 32, "vocab_size_per_layer_input": 128,
+        "num_kv_shared_layers": 2, "hidden_size_per_layer_input": 8, "sliding_window": 8,
+        "sliding_window_pattern": 3, "use_double_wide_mlp": false,
+        "layer_types": [
+          "sliding_attention", "sliding_attention", "full_attention", "sliding_attention",
+          "sliding_attention", "full_attention"
+        ]
+        """
+
+    /// One case per model in MLXLLM's and MLXVLM's `BatchPositionedModels.swift`.
+    static let marked: [Marked] = [
+        .llm("apertus"),
+        .llm(
+            "baichuan_m1",
+            """
+            "sliding_window": 8, "sliding_window_layers": [1], "conv_window": 2,
+            "num_swa_attention_heads": 4, "num_swa_key_value_heads": 2
+            """, readsTogether: false),
+        .llm("cohere", #""logit_scale": 0.0625"#),
+        .llm("deepseek_v2"),
+        .llm("dory", #""tie_word_embeddings": false"#),
+        .llm("ernie4_5", #""use_bias": false"#),
+        .llm("exaone4"),
+        .llm("gemma"),
+        .llm(
+            "gemma2",
+            """
+            "attn_logit_softcapping": 50.0, "final_logit_softcapping": 30.0,
+            "query_pre_attn_scalar": 16, "sliding_window": 8
+            """),
+        .llm(
+            "gemma3_text",
+            #""sliding_window": 8, "sliding_window_pattern": 2, "query_pre_attn_scalar": 16"#),
+        .llm("gemma4", gemma4Text),
+        .llm("gemma4_text", gemma4Text),
+        .llm("glm4", #""attention_bias": false, "partial_rotary_factor": 0.5"#),
+        .llm(
+            "gpt_oss",
+            """
+            "num_local_experts": 4, "num_experts_per_tok": 2, "sliding_window": 8,
+            "layer_types": ["sliding_attention", "full_attention"]
+            """),
+        .llm(
+            "granite",
+            """
+            "logits_scaling": 1.0, "embedding_multiplier": 1.0, "attention_multiplier": 0.25,
+            "residual_multiplier": 1.0, "attention_bias": false, "mlp_bias": false
+            """),
+        .llm("helium"),
+        .llm("hunyuan_v1_dense"),
+        .llm("internlm2"),
+        .llm("lfm2"),
+        .llm(
+            "lfm3",
+            """
+            "num_hidden_layers": 4, "sliding_window": 8,
+            "layer_types": ["conv", "full_attention", "conv", "sliding_attention"]
+            """, readsTogether: false),
+        .llm("llama"),
+        .llm("mimo"),
+        .llm("minicpm"),
+        .llm(
+            "mistral3",
+            """
+            "rope_parameters": {
+              "rope_theta": 10000.0, "llama_4_scaling_beta": 0.5,
+              "original_max_position_embeddings": 4
+            }
+            """),
+        .llm("mixtral"),
+        .llm("nanbeige"),
+        .llm("nanochat"),
+        .llm("olmo2"),
+        .llm("olmo3", #""sliding_window": 8"#),
+        .llm("olmoe", #""num_experts": 4, "num_experts_per_tok": 2"#),
+        .llm("phi", #""partial_rotary_factor": 0.5"#),
+        .llm("phi3", #""original_max_position_embeddings": 4096"#),
+        .llm(
+            "phimoe",
+            """
+            "original_max_position_embeddings": 4096, "num_local_experts": 4,
+            "num_experts_per_tok": 2
+            """),
+        .llm("qwen2"),
+        .llm("qwen3"),
+        .llm(
+            "qwen3_moe",
+            """
+            "num_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 32,
+            "decoder_sparse_step": 1, "mlp_only_layers": [], "norm_topk_prob": true
+            """),
+        .llm("smollm3"),
+        .llm("starcoder2"),
+        .vlm(
+            "fastvlm",
+            """
+            {
+              "model_type": "fastvlm", "hidden_size": 16, "num_hidden_layers": 1,
+              "intermediate_size": 32, "num_attention_heads": 2, "num_key_value_heads": 1,
+              "vocab_size": 128, "eos_token_id": 127, "mm_projector_type": "mlp2x_gelu",
+              "mm_hidden_size": 16, "tokenizer_model_max_length": 1024,
+              "tokenizer_padding_side": "right",
+              "vision_config": {
+                "cls_ratio": 1, "down_patch_size": 3, "down_stride": 2,
+                "downsamples": [false, false], "embed_dims": [16, 16], "hidden_size": 16,
+                "image_size": 128, "intermediate_size": 32, "layers": [1, 1],
+                "layer_scale_init_value": 0.00001, "mlp_ratios": [2, 2], "num_classes": 16,
+                "patch_size": 99, "pos_embs_shapes": [null, null], "projection_dim": 16,
+                "repmixer_kernel_size": 3, "token_mixers": ["repmixer", "repmixer"]
+              }
+            }
+            """),
+        .vlm(
+            "gemma3",
+            """
+            {
+              "model_type": "gemma3", "mm_tokens_per_image": 4,
+              "text_config": {
+                "model_type": "gemma3_text", "hidden_size": 16, "num_hidden_layers": 6,
+                "intermediate_size": 32, "num_attention_heads": 2, "num_key_value_heads": 1,
+                "head_dim": 8, "query_pre_attn_scalar": 8, "sliding_window": 8
+              },
+              "vision_config": {
+                "model_type": "siglip_vision_model", "num_hidden_layers": 1, "hidden_size": 16,
+                "intermediate_size": 32, "num_attention_heads": 2, "patch_size": 2,
+                "image_size": 8
+              }
+            }
+            """),
+        .vlm(
+            "gemma4",
+            """
+            {
+              "text_config": {
+                "hidden_size": 64, "num_hidden_layers": 6, "intermediate_size": 128,
+                "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 16,
+                "global_head_dim": 32, "vocab_size": 200, "vocab_size_per_layer_input": 200,
+                "num_kv_shared_layers": 2, "hidden_size_per_layer_input": 8,
+                "sliding_window": 8, "sliding_window_pattern": 3,
+                "max_position_embeddings": 4096
+              },
+              "vision_config": {
+                "num_hidden_layers": 1, "hidden_size": 16, "intermediate_size": 32,
+                "num_attention_heads": 2, "head_dim": 8, "position_embedding_size": 64
+              }
+            }
+            """),
+        .vlm(
+            "idefics3",
+            """
+            {
+              "model_type": "idefics3", "vocab_size": 128, "image_token_id": 127,
+              "scale_factor": 2,
+              "text_config": {
+                "model_type": "llama", "hidden_size": 32, "num_hidden_layers": 2,
+                "intermediate_size": 64, "num_attention_heads": 4, "num_key_value_heads": 2,
+                "rms_norm_eps": 1e-5, "vocab_size": 128, "rope_theta": 10000.0
+              },
+              "vision_config": {
+                "model_type": "idefics3_vision", "hidden_size": 16, "num_hidden_layers": 1,
+                "intermediate_size": 32, "num_attention_heads": 2, "patch_size": 4,
+                "image_size": 16
+              }
+            }
+            """),
+        .vlm(
+            "lfm2_vl",
+            """
+            {
+              "model_type": "lfm2_vl", "image_token_id": 127, "downsample_factor": 2,
+              "projector_hidden_size": 16, "projector_use_layernorm": false,
+              "text_config": {
+                "model_type": "lfm2", "vocab_size": 128, "hidden_size": 32,
+                "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
+                "intermediate_size": 64, "block_dim": 32, "block_multiple_of": 8,
+                "block_auto_adjust_ff_dim": false,
+                "layer_types": ["full_attention", "full_attention"]
+              },
+              "vision_config": {
+                "model_type": "siglip2_vision_model", "hidden_size": 16,
+                "intermediate_size": 32, "num_hidden_layers": 1, "num_attention_heads": 2,
+                "num_channels": 3, "num_patches": 16, "patch_size": 2, "layer_norm_eps": 1e-6
+              }
+            }
+            """),
+        .vlm(
+            "lfm3_omni",
+            """
+            {
+              "model_type": "lfm3_omni",
+              "text_config": {
+                "hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 4,
+                "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 8,
+                "vocab_size": 128, "conv_L_cache": 3, "sliding_window": 4,
+                "layer_types": ["conv", "full_attention", "conv", "sliding_attention"],
+                "rope_parameters": {
+                  "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.5},
+                  "sliding_attention": {"rope_theta": 10000}
+                }
+              },
+              "vision_config": {
+                "hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 2,
+                "num_attention_heads": 2, "num_key_value_heads": 1, "patch_size": 2,
+                "layer_types": ["conv", "full_attention"]
+              },
+              "audio_encoder_config": {
+                "conv_channels": 8, "hidden_size": 16, "num_mel_bins": 16, "sliding_window": 4,
+                "text_config": {
+                  "hidden_size": 16, "intermediate_size": 48, "num_hidden_layers": 2,
+                  "num_attention_heads": 2, "num_key_value_heads": 1, "norm_eps": 1e-5,
+                  "conv_L_cache": 3, "block_multiple_of": 16,
+                  "layer_types": ["conv", "full_attention"]
+                }
+              },
+              "depth_config": {
+                "hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 1,
+                "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 8,
+                "vocab_size": 1, "layer_types": ["full_attention"], "use_sandwich_norm": false,
+                "rope_parameters": {"full_attention": {"rope_theta": 1000000.0}}
+              },
+              "projector_hidden_size": 32, "num_codebooks": 2, "codebook_size": 5,
+              "audio_eos_code": 4, "maskgit_schedule": [1, 1],
+              "image_token_id": 120, "video_token_id": 121, "audio_token_id": 122,
+              "audio_out_token_id": 123, "audio_start_token_id": 110, "text_end_token_id": 111,
+              "mixed_start_token_id": 112, "eos_token_id": [113, 111]
+            }
+            """, readsTogether: false),
+        .vlm(
+            "mistral3",
+            """
+            {
+              "model_type": "mistral3", "image_token_index": 127, "spatial_merge_size": 1,
+              "vision_feature_layer": -1,
+              "text_config": {
+                "model_type": "mistral", "hidden_size": 32, "num_hidden_layers": 2,
+                "intermediate_size": 64, "num_attention_heads": 2, "num_key_value_heads": 1,
+                "head_dim": 16, "rms_norm_eps": 1e-5, "vocab_size": 128,
+                "max_position_embeddings": 512,
+                "rope_parameters": {
+                  "rope_theta": 10000.0, "llama_4_scaling_beta": 0.5,
+                  "original_max_position_embeddings": 4
+                }
+              },
+              "vision_config": {
+                "model_type": "pixtral", "hidden_size": 32, "num_hidden_layers": 1,
+                "num_attention_heads": 2, "intermediate_size": 64, "patch_size": 8,
+                "image_size": 32
+              }
+            }
+            """),
+        .vlm(
+            "pixtral",
+            """
+            {
+              "model_type": "pixtral", "vocab_size": 128, "image_token_index": 127,
+              "text_config": {
+                "model_type": "mistral", "hidden_size": 32, "num_hidden_layers": 2,
+                "intermediate_size": 64, "num_attention_heads": 4, "num_key_value_heads": 2,
+                "head_dim": 8, "rms_norm_eps": 1e-5, "vocab_size": 128, "rope_theta": 10000.0,
+                "use_qk_norm": true
+              },
+              "vision_config": {
+                "model_type": "pixtral", "hidden_size": 16, "num_hidden_layers": 1,
+                "num_attention_heads": 2, "intermediate_size": 32, "patch_size": 4,
+                "image_size": 8
+              }
+            }
+            """),
+        .vlm(
+            "qwen2_vl",
+            """
+            {
+              "model_type": "qwen2_vl", \(qwenVLText),
+              "vision_config": {
+                "depth": 1, "embed_dim": 32, "hidden_size": 64, "num_heads": 2,
+                "patch_size": 16, "mlp_ratio": 2.0, "spatial_patch_size": 16,
+                "spatial_merge_size": 2, "temporal_patch_size": 2, "in_channels": 3
+              }
+            }
+            """),
+        .vlm(
+            "qwen2_5_vl",
+            """
+            {
+              "model_type": "qwen2_5_vl", \(qwenVLText), "sliding_window": 32768,
+              "use_sliding_window": false, "max_window_layers": 2,
+              "vision_config": {
+                "depth": 1, "hidden_size": 32, "intermediate_size": 64, "out_hidden_size": 64,
+                "num_heads": 2, "patch_size": 16, "spatial_patch_size": 16,
+                "spatial_merge_size": 2, "temporal_patch_size": 2, "window_size": 64,
+                "fullatt_block_indexes": [0], "tokens_per_second": 2, "in_chans": 3
+              }
+            }
+            """),
+    ]
+
+    /// Every model marked ``BatchPositionedModel``, tiny and on the GPU: rows read together, or
+    /// read alone and joined, write what they write alone, in every case above. A model that
+    /// rotates each row by the batch cache's one offset fails the cases with cached prefixes:
+    /// PaliGemma's logits, so padded, differ by more than 1.
+    @Test(arguments: marked)
+    func markedModelsWriteWhatTheyWriteAlone(_ marked: Marked) async throws {
+        let model = try await marked.model()
+        #expect(model is BatchPositionedModel, "\(marked.modelType) is not a BatchPositionedModel")
+        for (label, rows) in Self.cases {
+            let (recorders, reads, _) = try Self.batched(model, [rows], choices: 5, stepSize: 4)
+            let expected = marked.readsTogether ? [rows.count] : rows.map { _ in 1 }
+            #expect(reads == expected, "\(marked.modelType) \(label): reads \(reads)")
+            try Self.expectAlone(
+                model, rows, recorders, choices: 5, tolerance: 1e-3,
+                "\(marked.modelType) \(label)")
+        }
+    }
 }

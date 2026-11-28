@@ -301,7 +301,7 @@ package final class GuidedBatchRow: BatchRowController {
         let maskArray = GuidedGenerationLoop.buildMaskArray(
             for: mask, vocabSize: vocabSize, logitDim: logits.dim(-1))
         self.mask = mask
-        return GuidedGenerationLoop.maskedArgMax(
+        return GuidedGenerationLoop.maskedSample(
             logits: logits, maskArray: maskArray, closingBias: bias)
     }
 

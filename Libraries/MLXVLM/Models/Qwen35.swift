@@ -222,8 +222,6 @@ public struct Qwen35Configuration: Codable, Sendable {
     public var vocabSize: Int { _vocabSize ?? textConfiguration.vocabularySize }
     private let _eosTokenId: IntOrIntArray?
     public var eosTokenId: [Int]? { _eosTokenId?.values }
-    /// Hadamard metadata file of a PrismML `prism_hadamard_qwen35` checkpoint.
-    public let hadamardConfig: String?
 
     enum CodingKeys: String, CodingKey {
         case textConfiguration = "text_config"
@@ -238,7 +236,6 @@ public struct Qwen35Configuration: Codable, Sendable {
         case _visionEndTokenId = "vision_end_token_id"
         case _vocabSize = "vocab_size"
         case _eosTokenId = "eos_token_id"
-        case hadamardConfig = "hadamard_config"
     }
 }
 
@@ -1482,9 +1479,11 @@ public enum Qwen35Language {
             let cacheAnchorIndex = model.faIdx ?? model.ssmIdx
             var cacheOffset = 0
             var hasCacheAnchor = false
+            var anchorCache: KVCache?
             if let cache, let cacheAnchorIndex, cache.indices.contains(cacheAnchorIndex),
                 let cacheAnchor = cache[cacheAnchorIndex]
             {
+                anchorCache = cacheAnchor
                 cacheOffset = cacheAnchor.offset
                 hasCacheAnchor = true
             }
@@ -1520,28 +1519,9 @@ public enum Qwen35Language {
                         state[ropeDeltasKey] = deltas
                     }
                 } else {
-                    let batchSize = inputs.dim(0)
-                    let seqLength = inputs.dim(1)
-
-                    var delta = MLXArray(cacheOffset).asType(.int32)
-                    if let ropeDeltas {
-                        delta = delta + ropeDeltas.asType(.int32)
-                    }
-
-                    var base = MLXArray(0 ..< seqLength).asType(.int32)
-                    base = broadcast(base[.newAxis, 0...], to: [batchSize, seqLength])
-
-                    if delta.ndim == 0 {
-                        delta = broadcast(delta, to: [batchSize])
-                    } else if delta.dim(0) < batchSize {
-                        delta = repeated(delta, count: batchSize, axis: 0)
-                    } else if delta.dim(0) > batchSize {
-                        delta = delta[0 ..< batchSize]
-                    }
-
-                    base = base + delta[0..., .newAxis]
-                    positionIds = broadcast(
-                        base[.newAxis, 0..., 0...], to: [3, batchSize, seqLength])
+                    positionIds = QwenVL.decodePositionIds(
+                        cache: anchorCache, ropeDeltas: ropeDeltas ?? MLXArray(Int32(0)),
+                        batch: inputs.dim(0), length: inputs.dim(1))
                 }
             }
 
@@ -2117,5 +2097,5 @@ extension Qwen35 {
 // `Qwen35MoE` subclasses `Qwen35` and inherits both declarations.
 extension Qwen35 {
     public var toolCallFormat: ToolCallFormat? { .qwen35 }
-    public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
+    public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.qwen35 }
 }

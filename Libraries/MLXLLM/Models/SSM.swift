@@ -121,9 +121,10 @@ func ssmUpdateKernel(
 public func segsum(_ x: MLXArray, mask: MLXArray? = nil) -> MLXArray {
     let l = x.dim(-1)
     var x = x
+    // (B, L) -> (B, 1, L), so both uses below broadcast across the heads of x.
+    let mask = mask.map { MLX.expandedDimensions($0, axis: 1) }
 
-    if let mask = mask {
-        let mask = MLX.expandedDimensions(mask, axis: 1)
+    if let mask {
         x = x * mask
     }
 
@@ -132,11 +133,8 @@ public func segsum(_ x: MLXArray, mask: MLXArray? = nil) -> MLXArray {
     var xSegsum = MLX.cumsum(x, axis: -2)
 
     if let mask = mask {
-        // Expand mask to include heads dimension so outer product
-        // produces (B, 1, L, L) broadcastable with (B, H, L, L)
-        let expandedMask = MLX.expandedDimensions(mask, axis: 1)
         xSegsum = which(
-            expandedMask[.ellipsis, .newAxis, 0...] * expandedMask[.ellipsis, .newAxis],
+            mask[.ellipsis, .newAxis, 0...] * mask[.ellipsis, .newAxis],
             xSegsum,
             MLXArray(Float(-Float.infinity), dtype: xSegsum.dtype)
         )

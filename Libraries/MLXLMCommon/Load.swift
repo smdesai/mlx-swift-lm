@@ -434,8 +434,6 @@ public func loadWeights(
             urls: weightURLs, excludedNamespaces: excludedNamespaces)
         checkpoint.perLayerQuantization = perLayerQuantization
         checkpoint = try model.prepareCheckpoint(checkpoint)
-        try (model as? any PackedModuleInstalling)?.installPackedModules(
-            weights: &checkpoint.weights, modelDirectory: modelDirectory)
         try applyCheckpoint(checkpoint, to: model)
     }
 

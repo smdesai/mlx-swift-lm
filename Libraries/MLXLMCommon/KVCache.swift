@@ -4,6 +4,12 @@ import Foundation
 import MLX
 import MLXNN
 
+/// Materializes a bounded state view. A contiguous slice can still pin its source's allocation.
+func materializedCacheState(_ array: MLXArray) -> MLXArray {
+    let input = array.ndim == 0 ? array.reshaped(1) : array
+    return take(input, MLXArray(0 ..< input.dim(0)), axis: 0).reshaped(array.shape)
+}
+
 /// Offset to use with ``applyRotaryPosition(_:to:offset:)``.
 ///
 /// See ``KVCache/ropeOffset``.
@@ -61,6 +67,14 @@ public protocol KVCache: Evaluatable {
 
     /// get the current state for serialization
     var state: [MLXArray] { get set }
+
+    /// Read the live attention keys and values without updating the cache.
+    ///
+    /// Unlike ``KVCache/state``, which is an implementation-defined serialization
+    /// representation, this returns dense K/V in chronological order, trimmed
+    /// to the entries currently visible to attention. Caches that do not store
+    /// attention K/V return `nil`.
+    func currentKeyValues() -> (keys: MLXArray, values: MLXArray)?
 
     /// get/set metadata state as string array for serialization
     var metaState: [String] { get set }
@@ -144,6 +158,8 @@ extension KVCache {
     public func prepare(lengths: MLXArray?) {}
 
     public func finalize() {}
+
+    public func currentKeyValues() -> (keys: MLXArray, values: MLXArray)? { nil }
 }
 
 public func withPreparedCache<Result>(
@@ -268,6 +284,8 @@ open class BaseKVCache: KVCache {
             }
         }
     }
+
+    open func currentKeyValues() -> (keys: MLXArray, values: MLXArray)? { nil }
 
     open var metaState: [String] {
         get { [""] }
@@ -637,6 +655,15 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
         }
     }
 
+    public override func currentKeyValues() -> (keys: MLXArray, values: MLXArray)? {
+        guard let keys, let values else { return nil }
+        let count = Swift.min(offset, keys.dim(2))
+        return (
+            keys[.ellipsis, ..<count, 0...],
+            values[.ellipsis, ..<count, 0...]
+        )
+    }
+
     public override var isTrimmable: Bool { true }
 
     @discardableResult
@@ -707,7 +734,7 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
 }
 
 /// Rotating KV cache for sliding window attention
-public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
+public class RotatingKVCache: BaseKVCache, KVCacheAttentionProtocol, CustomDebugStringConvertible {
     public override class var serializedClassName: String? { "RotatingKVCache" }
 
     public override class func restore(
@@ -869,7 +896,17 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
     }
 
     private func retainedView(tail: Int) -> (MLXArray, MLXArray)? {
-        guard let keys = self.keys, let values = self.values else { return nil }
+        guard let keys, let values, let ranges = retainedRanges(tail: tail) else { return nil }
+        func view(_ array: MLXArray) -> MLXArray {
+            let parts = ranges.map { array[.ellipsis, $0, 0...] }
+            return parts.count == 1 ? parts[0] : concatenated(parts, axis: 2)
+        }
+        return (view(keys), view(values))
+    }
+
+    /// Storage rows holding the trailing `tail` entries, in chronological order.
+    private func retainedRanges(tail: Int) -> [Range<Int>]? {
+        guard let keys else { return nil }
 
         let available = wrapped ? keys.dim(2) : idx
         let prefix = Swift.min(keep, available)
@@ -878,27 +915,33 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
 
         if !wrapped || idx == available {
             if prefix == 0 || bound == available {
-                return (
-                    keys[.ellipsis, (available - bound) ..< available, 0...],
-                    values[.ellipsis, (available - bound) ..< available, 0...]
-                )
+                return [(available - bound) ..< available]
             }
         } else if prefix == 0 && bound <= idx {
-            return (
-                keys[.ellipsis, (idx - bound) ..< idx, 0...],
-                values[.ellipsis, (idx - bound) ..< idx, 0...]
-            )
+            return [(idx - bound) ..< idx]
         }
 
         let recent = Swift.min(bound - prefix, idx - prefix)
         let older = bound - prefix - recent
-        let ranges = [0 ..< prefix, (available - older) ..< available, (idx - recent) ..< idx]
+        return [0 ..< prefix, (available - older) ..< available, (idx - recent) ..< idx]
             .filter { !$0.isEmpty }
-        func view(_ array: MLXArray) -> MLXArray {
-            let parts = ranges.map { array[.ellipsis, $0, 0...] }
-            return parts.count == 1 ? parts[0] : concatenated(parts, axis: 2)
+    }
+
+    /// Marks the storage rows inside the attention window, so a decode step can attend the
+    /// ring in place and leave the rewind reserve out.
+    private func attentionWindowMask(rows: Int) -> MLXArray? {
+        guard rows > maxCacheSize, let ranges = retainedRanges(tail: maxCacheSize) else {
+            return nil
         }
-        return (view(keys), view(values))
+        var inWindow = [Bool](repeating: false, count: rows)
+        for range in ranges {
+            inWindow.replaceSubrange(range, with: repeatElement(true, count: range.count))
+        }
+        return MLXArray(inWindow)
+    }
+
+    public override func currentKeyValues() -> (keys: MLXArray, values: MLXArray)? {
+        logicalView(tail: .max)
     }
 
     private func updateConcat(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
@@ -1004,6 +1047,32 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
         return result
     }
 
+    /// Attends a single decode token to the ring in place when a rewind reserve is configured.
+    ///
+    /// ``update(keys:values:)`` returns a copy of the window without the reserve rows. This
+    /// masks the reserve rows instead, so a reserve costs no copy per token. Other writes and
+    /// caller-supplied masks take the ``update(keys:values:)`` path unchanged.
+    public func updateAndAttend(
+        queries: MLXArray,
+        keys: MLXArray,
+        values: MLXArray,
+        scale: Float,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode
+    ) -> MLXArray {
+        guard rewindCapacity > 0, keys.dim(2) == 1, case .none = mask else {
+            let (cachedKeys, cachedValues) = update(keys: keys, values: values)
+            return MLXFast.scaledDotProductAttention(
+                queries: queries, keys: cachedKeys, values: cachedValues, scale: scale,
+                mask: mask)
+        }
+        wrappedFlag = wrapped
+        let (ringKeys, ringValues) = updateInPlace(keys: keys, values: values)
+        let windowMask = attentionWindowMask(rows: ringKeys.dim(2))
+        return MLXFast.scaledDotProductAttention(
+            queries: queries, keys: ringKeys, values: ringValues, scale: scale,
+            mask: windowMask.map { .array($0) } ?? .none)
+    }
+
     public override var state: [MLXArray] {
         get {
             guard let keys = self.keys, let values = self.values else { return [] }
@@ -1025,6 +1094,11 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
             // Note: RotatingKVCache doesn't set offset from keys like KVCache does
             // The offset is managed through meta_state
         }
+    }
+
+    var temporalState: [MLXArray] {
+        guard let keys = self.keys, let values = self.values else { return [] }
+        return [temporalOrder(keys), temporalOrder(values)]
     }
 
     public override var metaState: [String] {
@@ -1218,6 +1292,22 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
         return new
     }
 
+    /// Excludes a multi-token prefill's temporary rows beyond the configured history.
+    package func copyForCheckpoint() -> any KVCache {
+        let new = copy() as! RotatingKVCache
+        if (keys?.dim(2) ?? 0) > storageCapacity,
+            let (keys, values) = retainedView(tail: storageCapacity)
+        {
+            new.keys = keys
+            new.values = values
+            new.idx = keys.dim(2)
+            new.wrappedFlag = false
+        }
+        new.keys = new.keys.map(materializedCacheState)
+        new.values = new.values.map(materializedCacheState)
+        return new
+    }
+
     /// Convert to a quantized cache.
     ///
     /// Rotating-cache quantization needs a representation that preserves temporal ordering and
@@ -1350,6 +1440,18 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
         let trimmedValues = treeMap({ $0[.ellipsis, ..<offset, 0...] }, values)
 
         return (trimmedKeys, trimmedValues)
+    }
+
+    public override func currentKeyValues() -> (keys: MLXArray, values: MLXArray)? {
+        guard let (keys, values) = getQuantizedState() else { return nil }
+        return (
+            dequantized(
+                keys.0, scales: keys.1, biases: keys.2,
+                groupSize: groupSize, bits: bits, mode: mode),
+            dequantized(
+                values.0, scales: values.1, biases: values.2,
+                groupSize: groupSize, bits: bits, mode: mode)
+        )
     }
 
     /// Update cache and return quantized tuples (Python's update_and_fetch)
@@ -1640,6 +1742,15 @@ public class ChunkedKVCache: KVCacheSimple {
         self.values![.ellipsis, prev ..< end, 0...] = values
 
         return (self.keys![.ellipsis, ..<end, 0...], self.values![.ellipsis, ..<end, 0...])
+    }
+
+    public override func currentKeyValues() -> (keys: MLXArray, values: MLXArray)? {
+        guard let keys, let values else { return nil }
+        let count = Swift.min(offset - startPosition, keys.dim(2))
+        return (
+            keys[.ellipsis, ..<count, 0...],
+            values[.ellipsis, ..<count, 0...]
+        )
     }
 
     @discardableResult
@@ -2394,7 +2505,7 @@ public class ArraysCache: BaseKVCache {
     }
 
     public override func innerState() -> [MLXArray] {
-        cache.compactMap { $0 }
+        (cache + [leftPadding, lengths]).compactMap { $0 }
     }
 
     public subscript(index: Int) -> MLXArray? {
@@ -2422,6 +2533,14 @@ public class ArraysCache: BaseKVCache {
         new.offset = self.offset
         new.leftPadding = self.leftPadding
         new.lengths = self.lengths
+    }
+
+    package func copyForCheckpoint() -> any KVCache {
+        let new = copy() as! ArraysCache
+        new.cache = cache.map { $0.map(materializedCacheState) }
+        new.leftPadding = leftPadding.map(materializedCacheState)
+        new.lengths = lengths.map(materializedCacheState)
+        return new
     }
 
     internal var batchSize: Int {
@@ -2862,15 +2981,17 @@ public class CacheList: BaseKVCache {
     /// Rewrite every non-composite child while preserving its stable tree path.
     func rewriteLeaves(
         path: [Int],
+        includingAuxiliary: Bool = false,
         using transform: (KVCacheLeaf) -> KVCache
     ) {
         caches = caches.enumerated().map { index, child in
             let childPath = path + [index]
             if let list = child as? CacheList {
-                list.rewriteLeaves(path: childPath, using: transform)
+                list.rewriteLeaves(
+                    path: childPath, includingAuxiliary: includingAuxiliary, using: transform)
                 return list
             }
-            if child is any AuxiliaryKVCache {
+            if !includingAuxiliary && child is any AuxiliaryKVCache {
                 return child
             }
             let leaf = KVCacheLeaf(path: childPath, cache: child)
@@ -2999,9 +3120,9 @@ struct KVCacheError: Error, LocalizedError {
 /// A snapshot does not carry the chat transcript. A `ChatSession` restored from one appends each
 /// new message rather than re-rendering the conversation, so a later image-bearing turn builds a
 /// different prompt than it would in a session that still holds its history. Positions stay
-/// correct either way. On vision encoders that attend across image boundaries (Qwen2-VL today)
-/// the new image's features differ too, since it is encoded alone rather than beside the cached
-/// one; Qwen2.5-VL, Qwen3-VL, and GLM-OCR isolate each image and are unaffected.
+/// correct either way. On vision encoders that attend across image boundaries the new image's
+/// features differ too, since it is encoded alone rather than beside the cached one; Qwen2-VL,
+/// Qwen2.5-VL, Qwen3-VL, and GLM-OCR isolate each image and are unaffected.
 ///
 /// The cache instances are mutable reference types. Transfer a snapshot to one session or copy the
 /// caches before constructing multiple sessions from it.

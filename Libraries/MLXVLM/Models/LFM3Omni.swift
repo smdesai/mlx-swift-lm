@@ -1483,6 +1483,3 @@ public protocol AdditionalStopTokensProviding {
 extension LFM3Omni {
     public var toolCallFormat: ToolCallFormat? { .xmlFunction }
 }
-
-// Attention rotates by each row's `cache.ropeOffset`, so a batch can pad its rows.
-extension LFM3Omni: BatchPositionedModel {}

@@ -89,6 +89,9 @@ public enum BatchRowDecision: Equatable, Sendable {
 /// A padded row sits at a column other than its position, so only such a model reads and writes
 /// padded rows correctly. ``BatchGenerator/PromptReading/togetherWhereSafe`` reads prompts
 /// together only for these models, and `MLXLanguageModel`'s batching batches only these.
+///
+/// MLXLLM's and MLXVLM's `BatchPositionedModels.swift` list the conforming models, each checked
+/// against its rows run alone in `BatchedPrefillTests`.
 public protocol BatchPositionedModel: LanguageModel {}
 
 /// What a controlled row is fed in the coming step.
