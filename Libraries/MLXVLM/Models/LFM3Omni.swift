@@ -131,7 +131,7 @@ public struct LFM3TextConfiguration: Codable, Sendable {
     }
 }
 
-public struct LFM3VisionConfiguration: Codable, Sendable {
+public struct LFM3OmniVisionConfiguration: Codable, Sendable {
     public let hiddenSize: Int
     public let intermediateSize: Int
     public let hiddenLayers: Int
@@ -301,7 +301,7 @@ public struct LFM3AudioEncoderConfiguration: Codable, Sendable {
 /// Configuration for ``LFM3Omni`` (`model_type: lfm3_omni`).
 public struct LFM3OmniConfiguration: Codable, Sendable {
     public let textConfiguration: LFM3TextConfiguration
-    public let visionConfiguration: LFM3VisionConfiguration
+    public let visionConfiguration: LFM3OmniVisionConfiguration
     public let audioEncoderConfiguration: LFM3AudioEncoderConfiguration
     public let depthConfiguration: LFM3TextConfiguration
     public let modelType: String
@@ -357,7 +357,7 @@ public struct LFM3OmniConfiguration: Codable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         textConfiguration = try c.decode(LFM3TextConfiguration.self, forKey: .textConfiguration)
         visionConfiguration = try c.decode(
-            LFM3VisionConfiguration.self, forKey: .visionConfiguration)
+            LFM3OmniVisionConfiguration.self, forKey: .visionConfiguration)
         audioEncoderConfiguration = try c.decode(
             LFM3AudioEncoderConfiguration.self, forKey: .audioEncoderConfiguration)
         depthConfiguration = try c.decode(
@@ -729,7 +729,7 @@ enum LFM3Vision {
         @ModuleInfo(key: "q_layernorm") var qLayerNorm: RMSNorm
         @ModuleInfo(key: "k_layernorm") var kLayerNorm: RMSNorm
 
-        init(_ config: LFM3VisionConfiguration) {
+        init(_ config: LFM3OmniVisionConfiguration) {
             heads = config.attentionHeads
             kvHeads = config.kvHeads
             headDim = config.headDim
@@ -770,7 +770,7 @@ enum LFM3Vision {
         @ModuleInfo(key: "spatial_conv") var spatialConv: Conv2d
         @ModuleInfo(key: "out_proj") var outProj: Linear
 
-        init(_ config: LFM3VisionConfiguration) {
+        init(_ config: LFM3OmniVisionConfiguration) {
             merge = config.spatialMergeSize
             let hidden = config.hiddenSize
             let kernel = config.convKernelSize
@@ -808,7 +808,7 @@ enum LFM3Vision {
         @ModuleInfo(key: "operator_norm") var operatorNorm: RMSNorm
         @ModuleInfo(key: "ffn_norm") var ffnNorm: RMSNorm
 
-        init(_ config: LFM3VisionConfiguration, index: Int) {
+        init(_ config: LFM3OmniVisionConfiguration, index: Int) {
             if config.layerTypes[index] == "full_attention" {
                 _attention.wrappedValue = Attention(config)
             } else {
@@ -837,7 +837,7 @@ enum LFM3Vision {
     }
 
     final class VisionModel: Module {
-        let config: LFM3VisionConfiguration
+        let config: LFM3OmniVisionConfiguration
         /// Frames of one grid encoded together, to bound activation memory on long videos.
         static let framesPerBatch = 8
 
@@ -845,7 +845,7 @@ enum LFM3Vision {
         @ModuleInfo(key: "embedding_norm") var embeddingNorm: RMSNorm
         @ModuleInfo(key: "layers") var layers: [Layer]
 
-        init(_ config: LFM3VisionConfiguration) {
+        init(_ config: LFM3OmniVisionConfiguration) {
             self.config = config
             _patchifier.wrappedValue = Linear(
                 config.inChannels * config.temporalPatchSize * config.patchSize
