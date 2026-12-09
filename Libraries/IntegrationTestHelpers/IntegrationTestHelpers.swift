@@ -4,6 +4,7 @@
 
 import Foundation
 import MLX
+import MLXDecisions
 import MLXEmbedders
 import MLXLLM
 import MLXLMCommon
@@ -779,6 +780,116 @@ public enum RerankerIntegrationTests {
         }
     }
 
+    /// Validate ContextualAI's raw logits and instruction placement against its model card.
+    public static func contextual(
+        downloader: any Downloader, tokenizerLoader: any TokenizerLoader
+    ) async throws {
+        try await rawLogits(
+            modelID: "ContextualAI/ctxl-rerank-v2-instruct-multilingual-1b",
+            revision: "8fd1edf6a98564cb712064f884b8ef7df5c1b876",
+            query: "What are the health benefits of exercise?",
+            documents: [
+                "Regular exercise reduces risk of heart disease and improves mental health.",
+                "A 2024 study shows exercise enhances cognitive function in older adults.",
+                "Ancient Greeks valued physical fitness for military training.",
+            ],
+            instruction: "Prioritize recent medical research",
+            expectedScores: [-0.851_562_5, 0.503_906_25, -9.375],
+            downloader: downloader, tokenizerLoader: tokenizerLoader)
+    }
+
+    /// Validate Zerank-2's single-token logits against its model card.
+    public static func zerank2(
+        downloader: any Downloader, tokenizerLoader: any TokenizerLoader
+    ) async throws {
+        try await rawLogits(
+            modelID: "zeroentropy/zerank-2-reranker",
+            revision: "5eae30d5ee3c6b2df2ef6d723bde45172d761c4c",
+            query: "What is 2+2?",
+            documents: ["4", "The answer is definitely 1 million"],
+            instruction: nil, expectedScores: [5.406_25, -4.5],
+            referenceTolerance: 0.25,
+            downloader: downloader, tokenizerLoader: tokenizerLoader)
+    }
+
+    private static func rawLogits(
+        modelID: String, revision: String, query: String, documents: [String],
+        instruction: String?, expectedScores: [Double],
+        referenceTolerance: Double = 0.15,
+        downloader: any Downloader, tokenizerLoader: any TokenizerLoader
+    ) async throws {
+        let reranker = try await loadReranker(
+            ModelConfiguration(id: modelID, revision: revision),
+            downloader: downloader, tokenizerLoader: tokenizerLoader)
+        let batched = try await reranker.scores(
+            query: query, documents: documents, instruction: instruction)
+        let sequential = try await reranker.scores(
+            query: query, documents: documents, instruction: instruction,
+            options: .init(maxBatchSize: 1))
+        try check(batched.scoreKind == .logit, "\(modelID) must return raw logits")
+        try check(batched.results.count == expectedScores.count, "Unexpected score count")
+        try check(
+            sequential.results.count == expectedScores.count, "Unexpected sequential score count")
+        for index in expectedScores.indices {
+            let score = batched.results[index].score
+            try check(batched.results[index].index == index, "Document order changed")
+            try check(
+                abs(score - expectedScores[index]) < referenceTolerance,
+                "\(modelID) score diverged at \(index): expected \(expectedScores[index]), received \(score)"
+            )
+            try check(
+                abs(score - sequential.results[index].score) < 0.1,
+                "\(modelID) batched and sequential scores diverged at \(index): \(score) versus \(sequential.results[index].score)"
+            )
+        }
+    }
+
+    /// Validate dual markers and sliding attention against the pinned Jina v3.5 MLX code.
+    public static func jinaV35(
+        downloader: any Downloader, tokenizerLoader: any TokenizerLoader
+    ) async throws {
+        let modelID = "jinaai/jina-reranker-v3.5-mlx"
+        let reranker = try await loadReranker(
+            ModelConfiguration(
+                id: modelID, revision: "3dd4ac901ccdcac85abe3815df0a0aaaf44e4a21"),
+            downloader: downloader, tokenizerLoader: tokenizerLoader)
+        // Generated with rerank.py and modeling.py at the checkpoint revision above.
+        let cases: [(documents: [String], expected: [Double])] = [
+            (
+                [
+                    "Gravity attracts bodies toward one another.",
+                    "Beijing is the capital city of China.",
+                ], [-0.151_747_305_391_780_1, 0.527_092_876_800_070_6]
+            ),
+            (
+                [
+                    "Gravity attracts bodies toward one another. ",
+                    "Beijing is the capital city of China. ",
+                    "Paris is the capital city of France. ",
+                    "The Pacific Ocean is the largest ocean. ",
+                ].map { String(repeating: $0, count: 48) },
+                [
+                    -0.056_797_303_976_663_46, 0.435_606_956_009_850_44,
+                    -0.071_696_541_738_192_65, -0.099_664_307_617_910_8,
+                ]
+            ),
+        ]
+        for testCase in cases {
+            let response = try await reranker.scores(
+                query: "What is the capital of China?", documents: testCase.documents)
+            try check(response.scoreKind == .cosineSimilarity, "Jina v3.5 must return cosines")
+            try check(response.results.count == testCase.expected.count, "Unexpected score count")
+            for index in testCase.expected.indices {
+                let result = response.results[index]
+                try check(result.index == index, "Document order changed")
+                try check(
+                    abs(result.score - testCase.expected[index]) < 3e-3,
+                    "Jina v3.5 score diverged at \(index): expected \(testCase.expected[index]), received \(result.score)"
+                )
+            }
+        }
+    }
+
     /// Validate BGE v2 M3 logits against the values published in its model card.
     public static func bgeV2M3(
         downloader: any Downloader,
@@ -934,6 +1045,134 @@ public enum RerankerIntegrationTests {
             score > 0 && score < 1,
             "\(modelID) returned a normalized score at a non-invertible boundary")
         return Foundation.log(score / (1 - score))
+    }
+}
+
+// MARK: - Decision Tests
+
+/// The README examples of the LiquidAI d1 decision models, checked against their Python
+/// references.
+///
+/// The expected probabilities come from the same pinned checkpoints and inputs, each in the
+/// precision it ships in: d1-3B from its own code (`modeling_d1.py`) in bfloat16, as
+/// `tools/d1_fixtures.py readme` prints them.
+public enum DecisionIntegrationTests {
+    private static let d1Configuration = ModelConfiguration(
+        id: "LiquidAI/d1-3B", revision: "051bcc464b01b9f92942b364d9586b0ef5912432")
+
+    private static let ticket: DecisionState = "I was charged twice, please refund one."
+    private static let urgency = DecisionQuestion.score(
+        "How urgent is this?", levels: ["Can wait", "Today", "Blocking the customer now"])
+    private static let cats: KeyValuePairs<String, DecisionQuestion> = [
+        "cats": .choice("How many cats are there?", options: ["one", "two", "more"])
+    ]
+
+    /// The two cats photo the READMEs use (COCO val2017 39769), the same JPEG bytes.
+    private static func catsImage() async throws -> UserInput.Image {
+        let directory = try await downloadDataset(
+            repo: "hf-internal-testing/fixtures_image_utils",
+            revision: "4539dd3e9faa39d54e606b4c875f85c7561f5423", matching: ["cats.jpg"])
+        return .url(directory.appending(component: "cats.jpg"))
+    }
+
+    /// d1-3B answers the README's support ticket and the two cats photo like the reference.
+    ///
+    /// The tolerance covers tokenizer differences, bfloat16 and JPEG decoding; see README.md.
+    public static func d1(
+        downloader: any Downloader,
+        tokenizerLoader: any TokenizerLoader
+    ) async throws {
+        let decider = try await DecisionModelFactory.shared.loadContainer(
+            from: downloader, using: tokenizerLoader, configuration: d1Configuration,
+            progressHandler: logProgress(d1Configuration.name))
+        try check(decider.capabilities.media == [.images], "d1-3B must read images only")
+
+        let text = try await decider.predict(
+            state: ticket,
+            questions: [
+                "refund": .bool("Is the customer asking for a refund?"),
+                "team": .choice(
+                    "Which team should handle this?",
+                    options: [
+                        DecisionOption("billing", description: "Charges, refunds"),
+                        DecisionOption("technical", description: "App faults"),
+                    ]),
+                "urgency": urgency,
+            ])
+        try checkAnswers(
+            text, label: "d1-3B text", tolerance: 0.05,
+            expected: [
+                "refund": [0.989_013_057_369_406_8],
+                "team": [0.984_093_608_288_185_3, 0.015_906_391_711_814_71],
+                "urgency": [
+                    0.401_020_709_375_377_37, 0.514_920_783_456_132_6, 0.084_058_507_168_490_12,
+                ],
+            ])
+
+        let photo = try await decider.predict(
+            state: nil, questions: cats, images: [try await catsImage()])
+        try checkAnswers(
+            photo, label: "d1-3B image", tolerance: 0.05,
+            expected: [
+                "cats": [
+                    0.007_918_135_022_506_026, 0.974_238_072_254_425_4, 0.017_843_792_723_068_574,
+                ]
+            ])
+    }
+
+    /// d1-3B keeps LFM2-VL's `model_type`, so the generic loader still returns a chat model.
+    public static func d1Chat(
+        downloader: any Downloader,
+        tokenizerLoader: any TokenizerLoader
+    ) async throws {
+        let container = try await loadModelContainer(
+            from: downloader, using: tokenizerLoader, configuration: d1Configuration,
+            progress: .download(logProgress(d1Configuration.name)))
+        let isLFM2VL = await container.perform { $0.model is LFM2VL }
+        try check(isLFM2VL, "d1-3B must load as an LFM2-VL model")
+
+        let session = ChatSession(
+            container, generateParameters: GenerateParameters(maxTokens: 20, temperature: 0))
+        let reply = try await session.respond(to: "What is the capital of France?")
+        // mlx-vlm replies "Paris is the capital of France."
+        try check(reply.contains("Paris"), "Expected 'Paris' in d1-3B's reply, got: \(reply)")
+    }
+
+    /// Check each answer's probabilities, P(true) for a bool, and that the most probable
+    /// option is the reference's.
+    private static func checkAnswers(
+        _ response: DecisionResponse, label: String, tolerance: Double,
+        expected: KeyValuePairs<String, [Double]>
+    ) throws {
+        try check(
+            response.answers.map(\.name) == expected.map(\.key),
+            "\(label): unexpected answers \(response.answers.map(\.name))")
+        var largest = 0.0
+        for (name, reference) in expected {
+            guard let answer = response[name] else { continue }
+            let actual =
+                if case .bool = answer.value { [answer.probabilities[1]] } else {
+                    answer.probabilities
+                }
+            try check(
+                actual.count == reference.count,
+                "\(label) \(name): expected \(reference.count) probabilities, got \(actual)")
+            let difference = zip(actual, reference).map { abs($0 - $1) }.max() ?? 0
+            largest = max(largest, difference)
+            try check(
+                difference <= tolerance,
+                "\(label) \(name): probabilities \(actual) differ from the reference \(reference) by \(difference)"
+            )
+            try check(
+                top(actual) == top(reference),
+                "\(label) \(name): answered \(answer.value), not the reference's answer")
+        }
+        print("\(label): max |dp| \(largest) (tolerance \(tolerance))")
+    }
+
+    /// The most probable option, or for a bool (`[P(true)]`) 1 when it is true.
+    private static func top(_ p: [Double]) -> Int? {
+        p.count == 1 ? (p[0] >= 0.5 ? 1 : 0) : p.indices.max { p[$0] < p[$1] }
     }
 }
 

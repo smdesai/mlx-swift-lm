@@ -112,6 +112,8 @@ LLMRegistry.mellum2_1_12b_a2_5b_thinking_6bit  // mlx-community/Mellum2.1-12B-A2
 | `bailing_moe` | Bailing MoE |
 | `gpt_oss` | GPT OSS |
 | `minicpm` | MiniCPM |
+| `qwen4_exp` | Qwen3.8-Flash-Next (text only; no MTP or vision tower) |
+| `ricursive` | Ricursive (Ripple-65B Preview) |
 
 ### LFM3 tokenizer requirements
 
@@ -181,6 +183,18 @@ VLMRegistry.paligemma3bMix448_8bit // mlx-community/paligemma-3b-mix-448-8bit
 | `lfm2_vl`, `lfm2-vl` | LFM2 VL |
 | `muse_glimmer` | Meta Muse Glimmer (text, image, reasoning, and ATEM tool calls) |
 | `lfm3_omni` | LFM3-Omni (image, video, speech and text in; text out, or speech with `LFM3Omni.generateSpeech` and `LFM3Codec`) |
+| `inkling2`, `inkling2_loop` | Thinking Machines Inkling 2 Small and Inkling 2 Mini (text, image, reasoning, and Inkling tool calls; the vision tower loads on the first image; greedy or sampled speculative decoding with the DSpark draft in `mtp.safetensors`) |
+
+## Decision Models
+
+Load these with `DecisionModelFactory` from `MLXDecisions`. See [decisions.md](decisions.md).
+
+| model_type | Description |
+|------------|-------------|
+| `lfm2_vl`, `lfm2-vl` with `auto_map.AutoModel` ending in `D1Model` | LiquidAI d1-3B: decisions about text, JSON, and images. `VLMModelFactory` loads it as a plain LFM2-VL chat model. |
+
+LiquidAI's MLX conversions load the same way, for example `LiquidAI/d1-3B-MLX-4bit`, the
+d1-3B to use on an iPhone.
 
 ## Loading Any Model
 

@@ -171,6 +171,7 @@ private enum Language {
         @ModuleInfo var model: GemmaModel
 
         var kvHeads: [Int]
+        var kvCacheStart: KVCacheStart { .deferred }
 
         public init(_ args: PaliGemmaConfiguration.TextConfiguration) {
             self.model = GemmaModel(args)
@@ -525,6 +526,7 @@ public class PaliGemma: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public var loraLayers: [Module] {
         languageModel.model.layers

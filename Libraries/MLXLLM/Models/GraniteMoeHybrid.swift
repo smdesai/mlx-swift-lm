@@ -352,7 +352,7 @@ class GraniteMoeHybridSharedMLP: Module, UnaryLayer {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let splits = inputLinear(x).split(parts: 2, axis: -1)
-        return outputLinear(silu(splits[0]) * splits[1])
+        return outputLinear(swiGLU(splits[0], splits[1]))
     }
 }
 
@@ -369,7 +369,7 @@ class GraniteMoeHybridMLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        down(silu(gate(x)) * up(x))
+        down(swiGLU(gate(x), up(x)))
     }
 }
 
@@ -501,6 +501,7 @@ public class GraniteMoeHybridModelInner: Module {
 public class GraniteMoeHybridModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
     let logitsScaling: Float
 
     public let model: GraniteMoeHybridModelInner
@@ -536,7 +537,7 @@ public class GraniteMoeHybridModel: Module, LLMModel, KVCacheDimensionProvider {
             if layerType == "mamba" {
                 return MambaCache()
             } else {
-                return try makeAttentionKVCache(parameters: parameters)
+                return try makeAttentionKVCache(parameters: parameters, start: .deferred)
             }
         }
     }
