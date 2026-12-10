@@ -51,7 +51,7 @@ func gemma4DefaultTextRopeParameters() -> [String: [String: StringOrNumber]] {
     ]
 }
 
-private func gemma4MaskedScatter(
+func gemma4MaskedScatter(
     inputTensor: MLXArray, mask: MLXArray, source: MLXArray
 ) -> MLXArray {
     let flattenedInput = inputTensor.flattened()
@@ -189,10 +189,16 @@ private func gemma4BlockSequenceIdsForMask(_ tokenTypeIds: MLXArray) -> MLXArray
     return MLX.where(isVision, groupIds, MLXArray.zeros(like: groupIds) - 1)
 }
 
-private func gemma4ApplyBlockwiseBidirectionalOverlay(
+/// Let the new tokens of each vision block attend to each other in both directions.
+///
+/// `tokenTypeIds` covers only the new tokens. Cached keys get no block, so this is
+/// right only when the cache does not end inside a vision block: an image's soft
+/// tokens must all reach the model in one call.
+func gemma4ApplyBlockwiseBidirectionalOverlay(
     _ mask: MLXFast.ScaledDotProductAttentionMaskMode,
     tokenTypeIds: MLXArray,
     sequenceLength: Int,
+    cacheOffset: Int,
     windowSize: Int?
 ) -> MLXFast.ScaledDotProductAttentionMaskMode {
     let baseMask: MLXArray
@@ -205,18 +211,31 @@ private func gemma4ApplyBlockwiseBidirectionalOverlay(
         }
         baseMask = first
     case .causal:
-        baseMask = createCausalMask(n: sequenceLength, offset: 0, windowSize: windowSize)
+        baseMask = createCausalMask(
+            n: sequenceLength, offset: cacheOffset, windowSize: windowSize)
     case .none:
-        baseMask = MLXArray.ones([sequenceLength, sequenceLength], dtype: .bool)
+        baseMask = MLXArray.ones([sequenceLength, cacheOffset + sequenceLength], dtype: .bool)
     }
 
-    guard tokenTypeIds.dim(1) == baseMask.dim(-1) else {
+    // The cache sizes the key axis; a rotating cache can present fewer rows than its offset.
+    let cachedLength = baseMask.dim(-1) - sequenceLength
+    guard tokenTypeIds.dim(1) == sequenceLength, baseMask.dim(-2) == sequenceLength,
+        cachedLength >= 0
+    else {
         return mask
     }
 
     let blockSequenceIds = gemma4BlockSequenceIdsForMask(tokenTypeIds)
+    let keyBlockIds =
+        cachedLength == 0
+        ? blockSequenceIds
+        : concatenated(
+            [
+                MLXArray.zeros([blockSequenceIds.dim(0), cachedLength], dtype: .int32) - 1,
+                blockSequenceIds,
+            ], axis: 1)
     let queryBlocks = expandedDimensions(blockSequenceIds, axis: -1)
-    let keyBlocks = expandedDimensions(blockSequenceIds, axis: -2)
+    let keyBlocks = expandedDimensions(keyBlockIds, axis: -2)
     let sameBlock = (queryBlocks .!= -1) & (queryBlocks .== keyBlocks)
     return .array(baseMask | expandedDimensions(sameBlock, axis: 1))
 }
@@ -521,11 +540,8 @@ final class Gemma4TextRouter: Module {
 
         let scores = proj(normed)
 
-        let topKIndices = MLX.argPartition(scores, kth: -topKExperts, axis: -1)[
-            .ellipsis, (-topKExperts)...,
-        ]
-        var topKWeights = MLX.takeAlong(scores, topKIndices, axis: -1)
-        topKWeights = MLX.softmax(topKWeights, axis: -1)
+        let (topKIndices, topKScores) = moeRouterTopK(scores, k: topKExperts, normalize: false)
+        var topKWeights = MLX.softmax(topKScores, axis: -1)
         topKWeights = topKWeights * perExpertScale[topKIndices].asType(topKWeights.dtype)
         return (topKIndices, topKWeights)
     }
@@ -546,6 +562,7 @@ final class Gemma4TextExperts: Module {
             hiddenDims: moeIntermediateSize,
             numExperts: numExperts,
             activation: geluApproximate,
+            activationProduct: compiledGeluApproximateProduct,
             bias: false
         )
         super.init()
@@ -559,11 +576,17 @@ final class Gemma4TextExperts: Module {
         let hidden = x.dim(2)
         let topK = topKIndices.dim(-1)
 
-        let expertOutput = switchGLU(
-            x.reshaped(batch * length, hidden),
-            topKIndices.reshaped(batch * length, topK)
-        )
-        let weights = topKWeights.reshaped(batch * length, topK).asType(expertOutput.dtype)
+        let flatX = x.reshaped(batch * length, hidden)
+        let flatIndices = topKIndices.reshaped(batch * length, topK)
+        let flatWeights = topKWeights.reshaped(batch * length, topK)
+        let castWeights = flatWeights.asType(flatX.dtype)
+        if switchGLU.supportsDirectWeightedReduction(flatX, flatIndices, weights: castWeights) {
+            return switchGLU.callAndWeightedReduce(
+                flatX, flatIndices, weights: castWeights, fuseSortedReduction: true
+            ).reshaped(batch, length, hidden)
+        }
+        let expertOutput = switchGLU(flatX, flatIndices)
+        let weights = flatWeights.asType(expertOutput.dtype)
         return weightedExpertSum(expertOutput, weights).reshaped(batch, length, hidden)
     }
 }
@@ -605,7 +628,7 @@ final class Gemma4TextAttention: Module {
     @ModuleInfo(key: "q_norm") var qNorm: Gemma4RMSNormZeroShift
     @ModuleInfo(key: "k_norm") var kNorm: Gemma4RMSNormZeroShift?
     @ModuleInfo(key: "v_norm") var vNorm: Gemma4RMSNormNoScale?
-    @ModuleInfo var rope: OffsetLayer
+    @ModuleInfo var rope: RoPELayer
 
     init(config: Gemma4TextConfiguration, layerIdx: Int, kvSharedOnly: Bool = false) {
         self.config = config
@@ -664,18 +687,18 @@ final class Gemma4TextAttention: Module {
         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode = .none,
         cache: KVCache? = nil,
         sharedKV: Gemma4SharedKVState? = nil,
-        offset: Int? = nil
-    ) -> (MLXArray, Gemma4SharedKVState?, Int) {
+        offset: RoPEOffset? = nil
+    ) -> (MLXArray, Gemma4SharedKVState?, RoPEOffset) {
         let (batch, length, _) = (x.dim(0), x.dim(1), x.dim(2))
 
         var queries = qProj(x).reshaped(batch, length, numHeads, headDim)
         queries = qNorm(queries)
 
-        let currentOffset: Int
+        let currentOffset: RoPEOffset
         let kvState: Gemma4SharedKVState?
 
         if let sharedKV {
-            currentOffset = offset ?? 0
+            currentOffset = offset ?? .scalar(0)
             kvState = sharedKV
         } else {
             // KV-owning path: K/V projections must be present. If they are nil
@@ -686,7 +709,11 @@ final class Gemma4TextAttention: Module {
                 fatalError(
                     "Gemma4 attention called without sharedKV on a KV-shared layer")
             }
-            currentOffset = cache?.offset ?? 0
+            // Per-row positions, as MLXLLM's Gemma4Text. A batch cache's scalar `offset` is one
+            // value for every row, and `BatchRotatingKVCache` caps it at its window: past the
+            // window, every new token was rotated as if at the window's end, wrong for each row
+            // and differently wrong for left-padded ones.
+            currentOffset = cache?.ropeOffset ?? .scalar(0)
             var keys = kProj(x).reshaped(batch, length, numKVHeads, headDim)
             var values =
                 if useKEqV {
@@ -696,7 +723,7 @@ final class Gemma4TextAttention: Module {
                 }
             keys = kNorm(keys).transposed(0, 2, 1, 3)
             values = vNorm(values).transposed(0, 2, 1, 3)
-            keys = rope(keys, offset: currentOffset)
+            keys = applyRotaryPosition(rope, to: keys, offset: currentOffset)
             if let quantizedCache = cache as? QuantizedKVCacheProtocol {
                 let (quantizedKeys, quantizedValues) = quantizedCache.updateQuantized(
                     keys: keys, values: values)
@@ -716,7 +743,7 @@ final class Gemma4TextAttention: Module {
         }
 
         queries = queries.transposed(0, 2, 1, 3)
-        queries = rope(queries, offset: currentOffset)
+        queries = applyRotaryPosition(rope, to: queries, offset: currentOffset)
 
         guard let kvState else {
             fatalError("Gemma4 attention expected a KV state")
@@ -822,8 +849,8 @@ final class Gemma4TextDecoderLayer: Module {
         cache: KVCache? = nil,
         perLayerInput: MLXArray? = nil,
         sharedKV: Gemma4SharedKVState? = nil,
-        offset: Int? = nil
-    ) -> (MLXArray, Gemma4SharedKVState?, Int) {
+        offset: RoPEOffset? = nil
+    ) -> (MLXArray, Gemma4SharedKVState?, RoPEOffset) {
         var residual = x
         var h = inputLayerNorm(x)
         let (attentionOutput, kvState, attentionOffset) = selfAttention(
@@ -1073,14 +1100,15 @@ final class Gemma4TextBackbone: Module {
                 && !hasAudioTokens
                 && h0.dim(1) > 1
 
+            let fullCache =
+                firstFullCacheIdx < localCache.count ? localCache[firstFullCacheIdx] : nil
+            let slidingCache =
+                firstSlidingCacheIdx < localCache.count ? localCache[firstSlidingCacheIdx] : nil
             fullMask = createAttentionMask(
-                h: h0,
-                cache: firstFullCacheIdx < localCache.count ? localCache[firstFullCacheIdx] : nil,
-                returnArray: useBidirectionalVision)
+                h: h0, cache: fullCache, returnArray: useBidirectionalVision)
             slidingMask = createAttentionMask(
                 h: h0,
-                cache: firstSlidingCacheIdx < localCache.count
-                    ? localCache[firstSlidingCacheIdx] : nil,
+                cache: slidingCache,
                 windowSize: config.slidingWindow,
                 returnArray: useBidirectionalVision
             )
@@ -1089,19 +1117,21 @@ final class Gemma4TextBackbone: Module {
                     fullMask,
                     tokenTypeIds: tokenTypeIds,
                     sequenceLength: h0.dim(1),
+                    cacheOffset: fullCache?.offset ?? 0,
                     windowSize: nil
                 )
                 slidingMask = gemma4ApplyBlockwiseBidirectionalOverlay(
                     slidingMask,
                     tokenTypeIds: tokenTypeIds,
                     sequenceLength: h0.dim(1),
+                    cacheOffset: slidingCache?.offset ?? 0,
                     windowSize: config.slidingWindow
                 )
             }
         }
 
         var h = h0
-        var intermediates = [(kv: Gemma4SharedKVState?, offset: Int?)](
+        var intermediates = [(kv: Gemma4SharedKVState?, offset: RoPEOffset?)](
             repeating: (nil, nil), count: config.hiddenLayers)
         for (idx, layer) in layers.enumerated() {
             let sourceIdx = layerIdxToCacheIdx[idx]
@@ -1179,12 +1209,17 @@ final class Gemma4TextBackbone: Module {
 
 /// Module-internal — also consumed by `Gemma4Assistant.swift` (the MTP drafter
 /// reaches `embed_tokens` / `embed_scale` / `config.layer_types` through this).
-final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider {
+final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider, InputOnlyEmbeddingsProviding
+{
     let config: Gemma4TextConfiguration
     let finalLogitSoftcapping: Float?
 
     @ModuleInfo(key: "model") var model: Gemma4TextBackbone
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
+
+    var inputOnlyEmbeddings: [Embedding] {
+        [model.embedTokensPerLayer].compactMap { $0 } + (lmHead == nil ? [] : [model.embedTokens])
+    }
 
     var kvHeads: [Int] {
         (0 ..< config.hiddenLayers).map { idx in
@@ -1196,6 +1231,7 @@ final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider {
             }
         }
     }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(_ config: Gemma4TextConfiguration) {
         self.config = config
@@ -1215,7 +1251,7 @@ final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider {
             try makeHybridAttentionKVCache(
                 parameters: parameters,
                 slidingWindow: slidingWindow,
-                usesSlidingWindow: layerType != "full_attention")
+                usesSlidingWindow: layerType != "full_attention", start: .deferred)
         }
     }
 
@@ -1355,7 +1391,9 @@ package typealias Gemma4MultimodalEmbedder = MLXLMCommon.Gemma4MultimodalEmbedde
 
 // MARK: - Model
 
-public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, SuppressedTokensProviding {
+public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, SuppressedTokensProviding,
+    InputOnlyEmbeddingsProviding
+{
     @ModuleInfo(key: "vision_tower") private var visionTower: Gemma4VisionModel
     /// Module-internal — also reached by `Gemma4Assistant.swift` (drafter `bind()`
     /// walks here to cache the target's input embeddings, embed scale, and
@@ -1367,7 +1405,22 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
 
     public var vocabularySize: Int { config.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
     public var loraLayers: [Module] { languageModel.model.layers }
+    public var inputOnlyEmbeddings: [Embedding] { languageModel.inputOnlyEmbeddings }
+
+    /// Final-norm hidden states of the text decoder for `input`, `(B, L, hiddenSize)`: the
+    /// tensor the LM head consumes, built as `prepare` builds it, without the head or a cache.
+    @_spi(GemmaEncoder) public func hiddenStates(_ input: LMInput) throws -> MLXArray {
+        guard input.image != nil || input.video != nil else {
+            return languageModel.model(input.text.tokens).hidden
+        }
+        let (inputsEmbeds, perLayerInputs, tokenTypeIds) = try multimodalInputs(input)
+        return languageModel.model(
+            nil, inputsEmbeds: inputsEmbeds, perLayerInputs: perLayerInputs,
+            tokenTypeIds: tokenTypeIds
+        ).hidden
+    }
 
     /// Multimodal placeholder token IDs that must never be sampled as text.
     /// Seeded from the model configuration; the model factory merges
@@ -1394,6 +1447,19 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
 
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
         try languageModel.newCache(parameters: parameters)
+    }
+
+    /// Embeddings, per-layer inputs and token types for a multimodal `input`, shared by
+    /// `prepare` and `hiddenStates(_:)`.
+    private func multimodalInputs(_ input: LMInput) throws -> (MLXArray, MLXArray?, MLXArray) {
+        let (inputsEmbeds, perLayerInputs) = try getInputEmbeddings(
+            inputIds: input.text.tokens, image: input.image, video: input.video)
+        let tokenTypeIds = gemma4TokenTypeIds(
+            inputIds: input.text.tokens,
+            imageTokenId: config.imageTokenId,
+            videoTokenId: config.videoTokenId,
+            audioTokenId: config.audioTokenId)
+        return (inputsEmbeds, perLayerInputs, tokenTypeIds)
     }
 
     private func getInputEmbeddings(
@@ -1514,6 +1580,8 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
             inputTensor: inputsEmbeds, mask: maskExpanded, source: features)
     }
 
+    /// A warm `cache` must not end inside an image's soft tokens: the cached tokens
+    /// of that image could not attend to the rest of it.
     public func prepare(
         _ input: LMInput, cache: [any KVCache], state _: LMOutput.State?, prefill: PrefillParameters
     ) throws
@@ -1521,18 +1589,13 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
     {
         let convertedCache = cache.map { $0 }
         if input.image != nil || input.video != nil {
-            let (inputsEmbeds, perLayerInputs) = try getInputEmbeddings(
-                inputIds: input.text.tokens, image: input.image, video: input.video)
+            let (inputsEmbeds, perLayerInputs, tokenTypeIds) = try multimodalInputs(input)
             let result = languageModel(
                 nil,
                 cache: convertedCache,
                 inputsEmbeds: inputsEmbeds,
                 perLayerInputs: perLayerInputs,
-                tokenTypeIds: gemma4TokenTypeIds(
-                    inputIds: input.text.tokens,
-                    imageTokenId: config.imageTokenId,
-                    videoTokenId: config.videoTokenId,
-                    audioTokenId: config.audioTokenId)
+                tokenTypeIds: tokenTypeIds
             )
             let total = inputsEmbeds.dim(1)
             prefill.progress?(total, total)
@@ -1810,7 +1873,7 @@ private final class Gemma4UnifiedVisionEmbedder: Module {
 }
 
 public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider,
-    SuppressedTokensProviding
+    SuppressedTokensProviding, InputOnlyEmbeddingsProviding
 {
     @ModuleInfo(key: "language_model") private var languageModel: Gemma4TextLanguageModel
     @ModuleInfo(key: "vision_embedder") private var visionEmbedder: Gemma4UnifiedVisionEmbedder?
@@ -1821,7 +1884,22 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider,
 
     public var vocabularySize: Int { config.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
     public var loraLayers: [Module] { languageModel.model.layers }
+    public var inputOnlyEmbeddings: [Embedding] { languageModel.inputOnlyEmbeddings }
+
+    /// Final-norm hidden states of the text decoder for `input`, `(B, L, hiddenSize)`: the
+    /// tensor the LM head consumes, built as `prepare` builds it, without the head or a cache.
+    @_spi(GemmaEncoder) public func hiddenStates(_ input: LMInput) throws -> MLXArray {
+        guard input.image != nil || input.video != nil || input.audio != nil else {
+            return languageModel.model(input.text.tokens).hidden
+        }
+        let (inputsEmbeds, perLayerInputs, tokenTypeIds) = try multimodalInputs(input)
+        return languageModel.model(
+            nil, inputsEmbeds: inputsEmbeds, perLayerInputs: perLayerInputs,
+            tokenTypeIds: tokenTypeIds
+        ).hidden
+    }
 
     /// Multimodal placeholder token IDs that must never be sampled as text.
     /// Seeded from the model configuration; the model factory merges
@@ -1917,6 +1995,27 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider,
         )
     }
 
+    /// Embeddings, per-layer inputs and token types for a multimodal `input`, shared by
+    /// `prepare` and `hiddenStates(_:)`.
+    private func multimodalInputs(_ input: LMInput) throws -> (MLXArray, MLXArray?, MLXArray) {
+        let (inputsEmbeds, perLayerInputs) = try getInputEmbeddings(
+            inputIds: input.text.tokens,
+            pixelValues: input.image?.pixels,
+            imagePositionIds: input.image?.positionIds,
+            videoPixelValues: input.video?.pixels,
+            videoPositionIds: input.video?.positionIds,
+            audioFeatures: input.audio?.features,
+            audioMask: input.audio?.mask
+        )
+        let tokenTypeIds = gemma4TokenTypeIds(
+            inputIds: input.text.tokens,
+            imageTokenId: config.imageTokenId,
+            videoTokenId: config.videoTokenId,
+            audioTokenId: config.audioTokenId
+        )
+        return (inputsEmbeds, perLayerInputs, tokenTypeIds)
+    }
+
     private func getInputEmbeddings(
         inputIds: MLXArray,
         pixelValues: MLXArray? = nil,
@@ -1992,6 +2091,8 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider,
         return (inputsEmbeds, perLayerInputs)
     }
 
+    /// A warm `cache` must not end inside an image's soft tokens: the cached tokens
+    /// of that image could not attend to the rest of it.
     public func prepare(
         _ input: LMInput, cache: [any KVCache], state _: LMOutput.State?, prefill: PrefillParameters
     ) throws
@@ -2002,21 +2103,7 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider,
                 input, cache: cache, prefill: prefill, languageModel: languageModel)
         }
 
-        let (inputsEmbeds, perLayerInputs) = try getInputEmbeddings(
-            inputIds: input.text.tokens,
-            pixelValues: input.image?.pixels,
-            imagePositionIds: input.image?.positionIds,
-            videoPixelValues: input.video?.pixels,
-            videoPositionIds: input.video?.positionIds,
-            audioFeatures: input.audio?.features,
-            audioMask: input.audio?.mask
-        )
-        let tokenTypeIds = gemma4TokenTypeIds(
-            inputIds: input.text.tokens,
-            imageTokenId: config.imageTokenId,
-            videoTokenId: config.videoTokenId,
-            audioTokenId: config.audioTokenId
-        )
+        let (inputsEmbeds, perLayerInputs, tokenTypeIds) = try multimodalInputs(input)
         let result = languageModel(
             nil,
             cache: cache.map { $0 },
@@ -2071,6 +2158,76 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider,
     }
 }
 
+// MARK: - Checkpoint components
+
+extension Gemma4: ModelComponentsProviding {
+    public var modelComponents: [ModelComponent: [CheckpointComponent]] {
+        Gemma4Checkpoint.components
+    }
+}
+
+extension Gemma4Unified: ModelComponentsProviding {
+    public var modelComponents: [ModelComponent: [CheckpointComponent]] {
+        Gemma4Checkpoint.components
+    }
+}
+
+// MARK: - Prepared input splitting
+
+extension Gemma4: PreparedInputSplitting {
+
+    /// Keep the images whose soft tokens fall in the suffix. Each image runs through
+    /// the vision tower on its own, so dropping cached images leaves the rest unchanged.
+    ///
+    /// Returns `nil` for video, for a cut inside an image, and for a payload that does
+    /// not hold one image per placeholder run.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        guard input.image?.pixels.ndim == 4 else { return nil }
+        return ImagePromptSplit.rows(
+            input, droppingFirst: prefixTokenCount, imageTokenId: config.imageTokenId,
+            otherMediaTokenIds: [config.videoTokenId, config.audioTokenId])
+    }
+}
+
+extension Gemma4Unified: PreparedInputSplitting {
+
+    /// Keep the images whose soft tokens fall in the suffix, with their rows of
+    /// position ids. The vision embedder works on each patch alone, so dropping
+    /// cached images leaves the rest unchanged.
+    ///
+    /// Returns `nil` for video or audio, for a cut inside an image, and for a payload
+    /// that does not hold one image per placeholder run.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        guard let image = input.image, let positionIds = image.positionIds,
+            image.pixels.ndim == 3, positionIds.ndim == 3
+        else { return nil }
+        let imageCount = image.pixels.dim(0)
+        guard positionIds.dim(0) == imageCount else { return nil }
+        if let frames = image.frames, frames.count != imageCount { return nil }
+
+        guard
+            let split = ImagePromptSplit.text(
+                of: input, droppingFirst: prefixTokenCount, imageCount: imageCount,
+                imageTokenId: config.imageTokenId,
+                otherMediaTokenIds: [config.videoTokenId, config.audioTokenId])
+        else { return nil }
+
+        let kept = split.keptImages
+        return LMInput(
+            text: split.text,
+            image: kept.isEmpty
+                ? nil
+                : LMInput.ProcessedImage(
+                    pixels: image.pixels[kept.lowerBound ..< kept.upperBound],
+                    positionIds: positionIds[kept.lowerBound ..< kept.upperBound],
+                    frames: image.frames.map { Array($0[kept]) }))
+    }
+}
+
 // MARK: - MTP drafter target access
 
 /// A Gemma 4 - family VLM whose text stack is the shared
@@ -2113,6 +2270,7 @@ public struct Gemma4MessageGenerator: MessageGenerator {
                 "content": contentParts(for: message, layout: .imagesThenVideosThenText),
             ]
         }
+        addReasoning(to: &dictionary, for: message)
         addToolMetadata(to: &dictionary, for: message)
         return dictionary
     }
@@ -2282,9 +2440,8 @@ public struct Gemma4Processor: UserInputProcessor {
         }
 
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-        let mask = ones(like: promptArray).asType(.int8)
         return LMInput(
-            text: .init(tokens: promptArray, mask: mask), image: processedImage,
+            text: .init(tokens: promptArray), image: processedImage,
             video: processedVideo)
     }
 }
@@ -2425,7 +2582,16 @@ public struct Gemma4ProcessorConfiguration: Codable, Sendable {
     ///   - imageSize: Original image dimensions.
     ///   - budget: Soft tokens to fit; defaults to `maxSoftTokens`.
     public func aspectPreservingTargetSize(for imageSize: CGSize, budget: Int? = nil) -> CGSize {
-        let maxSoftTokens = budget ?? self.maxSoftTokens
+        Self.aspectPreservingTargetSize(
+            for: imageSize, maxSoftTokens: budget ?? maxSoftTokens, patchSize: patchSize,
+            poolingKernelSize: poolingKernelSize)
+    }
+
+    /// The same resize for any Gemma 4 vision geometry, shared with processors that
+    /// carry their own configuration, as Python's `get_aspect_ratio_preserving_size`.
+    static func aspectPreservingTargetSize(
+        for imageSize: CGSize, maxSoftTokens: Int, patchSize: Int, poolingKernelSize: Int
+    ) -> CGSize {
         let kernelArea = poolingKernelSize * poolingKernelSize
         let maxPatches = maxSoftTokens * kernelArea
         let sideMultiple = poolingKernelSize * patchSize
@@ -2805,8 +2971,7 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
         }
 
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-        let mask = ones(like: promptArray).asType(.int8)
-        return LMInput(text: .init(tokens: promptArray, mask: mask), image: processedImage)
+        return LMInput(text: .init(tokens: promptArray), image: processedImage)
     }
 }
 
@@ -2814,8 +2979,14 @@ public struct Gemma4UnifiedProcessor: UserInputProcessor {
 
 extension Gemma4 {
     public var toolCallFormat: ToolCallFormat? { .gemma4 }
+
+    /// Gemma 4 brackets its thinking in labeled channels rather than a delimiter
+    /// pair (see `ReasoningConfig.gemma4`).
+    public var reasoningConfig: ReasoningConfig? { .gemma4 }
 }
 
 extension Gemma4Unified {
     public var toolCallFormat: ToolCallFormat? { .gemma4 }
+
+    public var reasoningConfig: ReasoningConfig? { .gemma4 }
 }

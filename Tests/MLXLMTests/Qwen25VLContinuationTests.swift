@@ -6,7 +6,7 @@
 // however a prompt reaches the KV cache — one shot, windowed chunks, or split
 // across a warm continuation — the next-token logits must match, because M-RoPE
 // positions must be anchored at the cache offset (plus the carried rope delta),
-// never restarted at zero.
+// never restarted at zero. Image prompts must also keep the cache in the model dtype.
 
 import Foundation
 import MLX
@@ -114,6 +114,71 @@ final class Qwen25VLContinuationTests: XCTestCase {
     private let continuation = ContinuationAssertions(
         imageTokenId: 500, visionStartTokenId: 502)
 
+    /// M-RoPE computes cos and sin in float32. Without a cast back, an image prompt caches
+    /// float32 keys, and every later layer runs and caches in float32 too.
+    private func assertImagePromptKeepsCacheDtype<M: LanguageModel>(
+        _ model: M, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        model.apply { $0.dtype.isFloatingPoint ? $0.asType(.float16) : $0 }
+        try withRandomState(MLXRandom.RandomState(seed: 5)) {
+            let tokens = concatenated(
+                [continuation.textTokens(10), continuation.imageRun(), continuation.textTokens(8)],
+                axis: 1)
+            let cache = try model.newCache(parameters: nil)
+            let result = try model.prepare(
+                LMInput(text: .init(tokens: tokens), image: continuation.image()),
+                cache: cache, state: nil, prefill: PrefillParameters())
+            let (_, state) = try continuation.lastLogits(result)
+            let step = model(
+                LMInput.Text(tokens: continuation.textTokens(1)), cache: cache, state: state)
+            eval(step.logits)
+
+            for layer in cache {
+                XCTAssertEqual(
+                    layer.state.map(\.dtype), [.float16, .float16], file: file, line: line)
+            }
+        }
+    }
+
+    /// A decode step after an image prefill runs the fused `RoPE` at cache offset plus rope
+    /// delta. It must match the same token prefilled with the image in one forward, which
+    /// builds its M-RoPE cos/sin from position ids. The prompt is shorter than one prefill
+    /// window, so that forward takes the position-id path. The paths split the attention and
+    /// round cos/sin differently, so they agree to `splitTolerance`, not bitwise; the image
+    /// makes the rope delta nonzero, so a decode that ignored it would miss by far more.
+    private func assertImageDecodeMatchesFullPrefill<M: LanguageModel>(
+        _ model: M, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        try withRandomState(MLXRandom.RandomState(seed: 5)) {
+            let image = continuation.image()
+            let prefix = concatenated(
+                [continuation.textTokens(10), continuation.imageRun(), continuation.textTokens(8)],
+                axis: 1)
+            let next = continuation.textTokens(1, seed: 9)
+
+            let decodeCache = try model.newCache(parameters: nil)
+            let (_, state) = try continuation.lastLogits(
+                model.prepare(
+                    LMInput(text: .init(tokens: prefix), image: image),
+                    cache: decodeCache, state: nil, prefill: PrefillParameters()))
+            let decoded = model(
+                LMInput.Text(tokens: next), cache: decodeCache, state: state
+            ).logits[0..., -1, 0...]
+
+            let fullCache = try model.newCache(parameters: nil)
+            let (full, _) = try continuation.lastLogits(
+                model.prepare(
+                    LMInput(
+                        text: .init(tokens: concatenated([prefix, next], axis: 1)), image: image),
+                    cache: fullCache, state: nil, prefill: PrefillParameters()))
+
+            eval(decoded, full)
+            XCTAssertLessThanOrEqual(
+                continuation.maxAbsDiff(decoded, full), MatmulPrecision.splitTolerance,
+                "image decode step diverged from the full prefill", file: file, line: line)
+        }
+    }
+
     // MARK: - Qwen2.5-VL
 
     func testQwen25VLWarmTextContinuationMatchesFullPrefill() throws {
@@ -128,8 +193,20 @@ final class Qwen25VLContinuationTests: XCTestCase {
         try continuation.assertSplitMediaSuffixContinuation(makeTinyQwen25VL())
     }
 
+    func testQwen25VLSplitTextSuffixContinuationMatchesFullPrefill() throws {
+        try continuation.assertSplitTextSuffixContinuation(makeTinyQwen25VL())
+    }
+
     func testQwen25VLImageMidContinuationResumeState() throws {
         try continuation.assertImageMidContinuationResumeState(makeTinyQwen25VL())
+    }
+
+    func testQwen25VLRewoundStateContinuationMatchesFullPrefill() throws {
+        try continuation.assertRewoundStateContinuation(makeTinyQwen25VL())
+    }
+
+    func testQwen25VLRewoundStateKeepsThePrefixMediaDelta() throws {
+        try continuation.assertRewoundStateKeepsThePrefixMediaDelta(makeTinyQwen25VL())
     }
 
     func testQwen25VLWindowedPrefillMatchesSingleShot() throws {
@@ -150,6 +227,14 @@ final class Qwen25VLContinuationTests: XCTestCase {
             expectsIsolation: true)
     }
 
+    func testQwen25VLImagePromptKeepsCacheDtype() throws {
+        try assertImagePromptKeepsCacheDtype(makeTinyQwen25VL())
+    }
+
+    func testQwen25VLImageDecodeMatchesFullPrefill() throws {
+        try assertImageDecodeMatchesFullPrefill(makeTinyQwen25VL())
+    }
+
     // MARK: - Qwen2-VL
 
     func testQwen2VLWarmTextContinuationMatchesFullPrefill() throws {
@@ -164,6 +249,14 @@ final class Qwen25VLContinuationTests: XCTestCase {
         try continuation.assertImageMidContinuationResumeState(makeTinyQwen2VL())
     }
 
+    func testQwen2VLRewoundStateContinuationMatchesFullPrefill() throws {
+        try continuation.assertRewoundStateContinuation(makeTinyQwen2VL())
+    }
+
+    func testQwen2VLRewoundStateKeepsThePrefixMediaDelta() throws {
+        try continuation.assertRewoundStateKeepsThePrefixMediaDelta(makeTinyQwen2VL())
+    }
+
     func testQwen2VLWindowedPrefillMatchesSingleShot() throws {
         try continuation.assertWindowedTextPrefill(makeTinyQwen2VL())
     }
@@ -172,21 +265,20 @@ final class Qwen25VLContinuationTests: XCTestCase {
         try continuation.assertWindowedImagePrefill(makeTinyQwen2VL())
     }
 
-    /// The counterexample the conformance rests on. `Qwen2VL` does not conform, so
-    /// the split runs through `QwenVL` directly with this model's ids; the logits
-    /// must diverge because its vision attention is unmasked across images.
-    func testQwen2VLAppendOnlyMediaSplitDiverges() throws {
+    func testQwen2VLImagePromptKeepsCacheDtype() throws {
+        try assertImagePromptKeepsCacheDtype(makeTinyQwen2VL())
+    }
+
+    func testQwen2VLImageDecodeMatchesFullPrefill() throws {
+        try assertImageDecodeMatchesFullPrefill(makeTinyQwen2VL())
+    }
+
+    /// `Qwen2VL` vision attention stays inside each image, so the split is exact.
+    func testQwen2VLAppendOnlyMediaSplitMatchesFullPrefill() throws {
         let model = try makeTinyQwen2VL()
         try continuation.assertAppendOnlyMediaSplit(
             model,
-            split: {
-                QwenVL.splitPreparedInput(
-                    $0,
-                    droppingFirst: $1,
-                    imageTokenId: model.config.baseConfiguration.imageTokenId,
-                    videoTokenId: model.config.baseConfiguration.videoTokenId,
-                    mergeSize: model.config.visionConfiguration.spatialMergeSize)
-            },
-            expectsIsolation: false)
+            split: { (model as PreparedInputSplitting).splitPreparedInput($0, droppingFirst: $1) },
+            expectsIsolation: true)
     }
 }

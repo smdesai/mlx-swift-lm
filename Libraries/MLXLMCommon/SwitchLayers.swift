@@ -10,6 +10,12 @@ public let compiledSiluProduct: @Sendable (MLXArray, MLXArray) -> MLXArray = com
     MLXNN.silu(gate) * up
 }
 
+public let compiledGeluApproximateProduct: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
+    shapeless: true
+) { gate, up in
+    MLXNN.geluApproximate(gate) * up
+}
+
 public let weightedExpertSum: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
     shapeless: true
 ) { outputs, weights in
@@ -102,6 +108,14 @@ package func weightedExpertUnsort(
     )[0]
 }
 
+/// Quantized expert projections benefit from grouping repeated expert routes at smaller batch
+/// sizes because each unsorted route can require another quantized weight read. Dense projections
+/// retain the higher crossover point, where sorting overhead is more readily amortized.
+@inline(__always)
+func shouldSortExpertRoutes(routeCount: Int, quantized: Bool) -> Bool {
+    routeCount >= (quantized ? 16 : 64)
+}
+
 // MARK: - SwitchGLU
 
 open class SwitchGLU: Module {
@@ -142,13 +156,14 @@ open class SwitchGLU: Module {
         hiddenDims: Int,
         numExperts: Int,
         activation: @escaping (MLXArray) -> MLXArray,
+        activationProduct: (@Sendable (MLXArray, MLXArray) -> MLXArray)? = nil,
         bias: Bool = false
     ) {
         self.inputDims = inputDims
         self.hiddenDims = hiddenDims
         self.numExperts = numExperts
         self.activation = activation
-        self.activationProduct = nil
+        self.activationProduct = activationProduct
 
         self._gateProj.wrappedValue = SwitchLinear(
             inputDims: inputDims, outputDims: hiddenDims, numExperts: numExperts, bias: bias)
@@ -179,7 +194,9 @@ open class SwitchGLU: Module {
         var x = MLX.expandedDimensions(x, axes: [-2, -3])
         x = transformInput(x)
 
-        let doSort = indices.size >= 64
+        let doSort = shouldSortExpertRoutes(
+            routeCount: indices.size,
+            quantized: upProj is QuantizedSwitchLinear)
 
         var idx = indices
         var inverseOrder = MLXArray()
@@ -223,7 +240,8 @@ open class SwitchGLU: Module {
         _ x: MLXArray, _ indices: MLXArray, weights: MLXArray
     ) -> Bool {
         let projections = [gateProj, upProj, downProj]
-        return inputDims.isMultiple(of: 64)
+        return Device.defaultDevice().deviceType == .gpu
+            && inputDims.isMultiple(of: 64)
             && x.ndim == 2
             && x.dim(1) == inputDims
             && x.dtype == .bfloat16
@@ -326,13 +344,14 @@ open class FusedGateUpSwitchGLU: Module {
         hiddenDims: Int,
         numExperts: Int,
         activation: @escaping (MLXArray) -> MLXArray,
+        activationProduct: (@Sendable (MLXArray, MLXArray) -> MLXArray)? = nil,
         bias: Bool = false
     ) {
         self.inputDims = inputDims
         self.hiddenDims = hiddenDims
         self.numExperts = numExperts
         self.activation = activation
-        self.activationProduct = nil
+        self.activationProduct = activationProduct
 
         self._gateUpProj.wrappedValue = SwitchLinear(
             inputDims: inputDims, outputDims: 2 * hiddenDims, numExperts: numExperts, bias: bias)
@@ -345,7 +364,9 @@ open class FusedGateUpSwitchGLU: Module {
     open func callAsFunction(_ x: MLXArray, _ indices: MLXArray) -> MLXArray {
         var x = MLX.expandedDimensions(x, axes: [-2, -3])
 
-        let doSort = indices.size >= 64
+        let doSort = shouldSortExpertRoutes(
+            routeCount: indices.size,
+            quantized: gateUpProj is QuantizedSwitchLinear)
 
         var idx = indices
         var inverseOrder = MLXArray()

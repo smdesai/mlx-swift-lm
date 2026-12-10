@@ -115,8 +115,11 @@ public struct TokenizerAdaptorMacro: ExpressionMacro {
                         additionalContext: [String: any Sendable]?
                     ) throws -> [Int] {
                         do {
+                            // Tools in their written order: swift-jinja sorts a dictionary's keys.
                             return try upstream.applyChatTemplate(
-                                messages: messages, tools: tools, additionalContext: additionalContext)
+                                messages: messages,
+                                tools: try MLXHuggingFace.ChatTemplateTools.ordered(tools),
+                                additionalContext: additionalContext)
                         } catch Tokenizers.TokenizerError.missingChatTemplate {
                             throw MLXLMCommon.TokenizerError.missingChatTemplate
                         }
@@ -167,12 +170,16 @@ public struct LoadContainerMacro: ExpressionMacro {
         }
 
         let progress =
-            if let expr = node.arguments.first(where: { $0.label?.text == "progressHandler" })?
-                .expression
+            if let handlers = node.arguments.first(where: { $0.label?.text == "progress" })?
+                .expression.description
             {
-                expr.description
+                handlers
+            } else if let legacy = node.arguments.first(where: {
+                $0.label?.text == "progressHandler"
+            })?.expression.description {
+                ".download(\(legacy))"
             } else {
-                "{ _ in }"
+                ".init()"
             }
 
         return
@@ -181,7 +188,7 @@ public struct LoadContainerMacro: ExpressionMacro {
                 from: #hubDownloader(),
                 using: #huggingFaceTokenizerLoader(),
                 configuration: \(configuration),
-                progressHandler: \(raw: progress))
+                progress: \(raw: progress))
             """
     }
 }
@@ -196,12 +203,16 @@ public struct LoadContextMacro: ExpressionMacro {
         }
 
         let progress =
-            if let expr = node.arguments.first(where: { $0.label?.text == "progressHandler" })?
-                .expression
+            if let handlers = node.arguments.first(where: { $0.label?.text == "progress" })?
+                .expression.description
             {
-                expr.description
+                handlers
+            } else if let legacy = node.arguments.first(where: {
+                $0.label?.text == "progressHandler"
+            })?.expression.description {
+                ".download(\(legacy))"
             } else {
-                "{ _ in }"
+                ".init()"
             }
 
         return
@@ -210,7 +221,7 @@ public struct LoadContextMacro: ExpressionMacro {
                 from: #hubDownloader(),
                 using: #huggingFaceTokenizerLoader(),
                 configuration: \(configuration),
-                progressHandler: \(raw: progress))
+                progress: \(raw: progress))
             """
     }
 }
@@ -240,6 +251,7 @@ public struct LanguageModelMacro: ExpressionMacro {
         if let resolver = argument("configurationResolver") {
             arguments.append("configurationResolver: \(resolver)")
         }
+        let progress = argument("progress")
         arguments.append(
             """
             weightsLocation: { id in
@@ -254,14 +266,17 @@ public struct LanguageModelMacro: ExpressionMacro {
                     return cache.repoDirectory(repo: repo, kind: .model)
                 }
             """)
+        if let progress {
+            arguments.append("progress: \(progress)")
+        }
         arguments.append(
             """
-            load: { configuration, progressHandler in
+            load: { configuration, progress in
                     try await loadModelContainer(
                         from: #hubDownloader(),
                         using: #huggingFaceTokenizerLoader(),
                         configuration: configuration,
-                        progressHandler: progressHandler)
+                        progress: progress)
                 }
             """)
 

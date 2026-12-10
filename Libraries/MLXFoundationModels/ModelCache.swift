@@ -65,6 +65,10 @@ actor ModelCache {
     /// Cached per-model logit biases (closing + whitespace). Pure functions of
     /// the tokenizer, so computed once per model and reused across requests.
     private var tokenizerBiases: [String: TokenizerBias] = [:]
+    /// Per-model snapshots of prompts the model has read, so a request that
+    /// extends one reads only what's new. They hold the model's own arrays, so
+    /// they go when the model does.
+    private var promptCaches: [String: PromptCacheStore] = [:]
     /// Most recent load error per model. Cleared on a subsequent successful
     /// load. Surfaced through `MLXLanguageModel.availability` so callers can
     /// distinguish "never tried" from "tried and failed".
@@ -204,13 +208,15 @@ actor ModelCache {
         return bias
     }
 
-    /// Gets a fresh constraint by cloning a cached template, or compiles and caches one first.
+    /// Gets a fresh constraint for `source`, compiling its grammar only the first time.
     ///
-    /// Grammar compilation is expensive (~5-20ms). By caching the compiled template
-    /// and cloning it (~0.1ms), repeated requests with the same schema skip recompilation.
-    /// When Fork() is unavailable (xgrammar < v0.1.34), the clone attempt fails gracefully
-    /// and each request compiles a fresh constraint instead. Any other clone failure
-    /// reaches the caller.
+    /// Compiling is the expensive step: about 17 ms on an iPhone for the JSON tool-call
+    /// envelope, about 0.9 s for the XML function-call grammar (`qwen_xml_parameter`
+    /// parameters). The compiled template is kept and never advanced; each request gets
+    /// `freshMatcher()` on it, a new matcher at the grammar's start (well under a
+    /// millisecond). Unlike `clone()`, that needs no `GrammarMatcher::Fork()`, which the
+    /// vendored xgrammar (v0.1.30) lacks: with `clone()`, nothing was ever cached and
+    /// every request compiled its grammar again.
     func makeConstraint(
         modelID: String,
         kind: ConstraintKind,
@@ -219,38 +225,35 @@ actor ModelCache {
         hostTokenizer: any Tokenizer,
         fastForward: Bool
     ) throws -> GrammarConstraint {
-        let cacheKey = "\(modelID):\(kind):\(source)"
+        // A template keeps its fast-forward setting, so the setting is part of the key.
+        let cacheKey = "\(modelID):\(kind):\(fastForward ? "ff" : "noff"):\(source)"
         if let template = constraintTemplates[cacheKey] {
-            do {
-                return try template.clone()
-            } catch GrammarError.forkFailed {
-                constraintTemplates.removeValue(forKey: cacheKey)
-            }
+            return try template.freshMatcher()
         }
-        let constraint: GrammarConstraint
+        let template: GrammarConstraint
         switch kind {
         case .json:
-            constraint = try GrammarConstraint(
+            template = try GrammarConstraint(
                 tokenizer: tokenizer,
                 jsonSchema: source,
                 fastForward: fastForward,
                 hostTokenizer: hostTokenizer
             )
         case .structuralTag:
-            constraint = try GrammarConstraint(
+            template = try GrammarConstraint(
                 tokenizer: tokenizer,
                 structuralTag: source,
                 fastForward: fastForward,
                 hostTokenizer: hostTokenizer
             )
         }
-        do {
-            let clone = try constraint.clone()
-            constraintTemplates[cacheKey] = constraint
-            return clone
-        } catch GrammarError.forkFailed {
-            return constraint
-        }
+        constraintTemplates[cacheKey] = template
+        return try template.freshMatcher()
+    }
+
+    /// How many compiled grammar templates are cached for `modelID`. Test seam.
+    func constraintTemplateCount(modelID: String) -> Int {
+        constraintTemplates.keys.filter { $0.hasPrefix("\(modelID):") }.count
     }
 
     /// Evicts all cached state: model containers, tokenizers, constraint
@@ -268,6 +271,7 @@ actor ModelCache {
         grammarTokenizers.removeAll()
         constraintTemplates.removeAll()
         tokenizerBiases.removeAll()
+        promptCaches.removeAll()
         lastErrors.removeAll()
     }
 
@@ -290,7 +294,26 @@ actor ModelCache {
             !$0.key.hasPrefix("\(modelID):")
         }
         tokenizerBiases.removeValue(forKey: modelID)
+        promptCaches.removeValue(forKey: modelID)
         lastErrors.removeValue(forKey: modelID)
+    }
+
+    /// The model's prompt-cache store, created the first time it's asked for, keeping
+    /// `capacity` snapshots (nil: the store's default).
+    ///
+    /// One store per model: every request the adapter sends uses the same cache
+    /// configuration (the default), so a snapshot always fits the next request's
+    /// cache.
+    func promptCache(modelID: String, capacity: Int? = nil) -> PromptCacheStore {
+        if let store = promptCaches[modelID] { return store }
+        let store = capacity.map { PromptCacheStore(capacity: $0) } ?? PromptCacheStore()
+        promptCaches[modelID] = store
+        return store
+    }
+
+    /// Whether the model has a prompt-cache store. Test seam.
+    func hasPromptCache(modelID: String) -> Bool {
+        promptCaches[modelID] != nil
     }
 }
 

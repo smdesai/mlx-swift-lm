@@ -10,9 +10,94 @@ private let cacheCreators: [@Sendable () -> any KVCache] = [
     { QuantizedKVCache() },
     { VarianceNormalizedKVCache(tileSize: 32, keyBits: 4, valueBits: 4) },
     { ChunkedKVCache(chunkSize: 16) },
+    { DirectAttentionKVCache() },
     { ArraysCache(size: 2) },
     { MambaCache() },
 ]
+
+@Test func testRewindableConvolutionCacheRoundTripsPromptCacheState() throws {
+    let cache = RewindableConvolutionCache(stateLength: 2, rollbackCapacity: 8)
+    let initial = MLXArray.zeros([1, 2, 4])
+    let input = MLXArray((0 ..< 20).map(Float.init)).reshaped(1, 5, 4)
+    cache.record(
+        input: input, initialState: initial,
+        currentState: input[0..., (-2)..., 0...])
+
+    let url = tempURL()
+    defer { try? FileManager.default.removeItem(at: url) }
+    try savePromptCache(url: url, cache: [cache], metadata: [:])
+    let (loaded, _) = try loadPromptCache(url: url)
+    let restored = try #require(loaded.first as? RewindableConvolutionCache)
+
+    #expect(restored.offset == 5)
+    #expect(restored.stateLength == 2)
+    #expect(restored.rollbackCapacity == 8)
+    assertArraysClose(restored.state, cache.state)
+    #expect(restored.trim(2) == 2)
+    #expect(restored.offset == 3)
+}
+
+@Test func testRewindableConvolutionCacheCopyPreservesPreparedBatchMetadata() throws {
+    let cache = RewindableConvolutionCache(stateLength: 2, rollbackCapacity: 8)
+    cache.prepare(lengths: [5, 3])
+    let copy = try #require(cache.copy() as? RewindableConvolutionCache)
+
+    #expect(copy.currentLengths?.asArray(Int.self) == [5, 3])
+    #expect(copy.stateLength == 2)
+    #expect(copy.rollbackCapacity == 8)
+}
+
+@Test func testHybridConvolutionTrimFailsWithoutPartiallyTrimmingAttention() {
+    for convolutionFirst in [false, true] {
+        let convolution = RewindableConvolutionCache(stateLength: 2, rollbackCapacity: 8)
+        let input = MLXArray.ones([1, 12, 4])
+        convolution.record(
+            input: input, initialState: MLXArray.zeros([1, 2, 4]),
+            currentState: input[0..., (-2)..., 0...])
+        let attention = KVCacheSimple()
+        let kv = MLXArray.ones([1, 1, 12, 4])
+        _ = attention.update(keys: kv, values: kv)
+        let caches: [KVCache] =
+            convolutionFirst
+            ? [convolution, attention] : [attention, convolution]
+        #expect(trimPromptCache(caches, numTokens: 9) == 0)
+        #expect(convolution.offset == 12)
+        #expect(attention.offset == 12)
+        #expect(CacheList(caches[0], caches[1]).trim(9) == 0)
+        #expect(convolution.offset == 12)
+        #expect(attention.offset == 12)
+        #expect(trimPromptCache(caches, numTokens: 8) == 8)
+        #expect(convolution.offset == 4)
+        #expect(attention.offset == 4)
+        #expect(trimPromptCache(caches, numTokens: 1) == 0)
+        #expect(convolution.offset == 4)
+        #expect(attention.offset == 4)
+    }
+}
+
+@Test(arguments: [7, 8, 12], [false, true])
+func testNativeHybridRewindChecksTheWrittenWindow(length: Int, convolutionFirst: Bool) {
+    let convolution = RewindableConvolutionCache(stateLength: 2, rollbackCapacity: 8)
+    let input = MLXArray((0 ..< length).map(Float.init)).reshaped(1, length, 1)
+    convolution.record(
+        input: input, initialState: MLXArray.zeros([1, 2, 1]),
+        currentState: input[0..., (-2)..., 0...])
+    let attention = RotatingKVCache(maxSize: 8, keep: 0)
+    let kv = input.reshaped(1, 1, length, 1)
+    _ = attention.update(keys: kv, values: kv)
+    let caches: [KVCache] =
+        convolutionFirst ? [convolution, attention] : [attention, convolution]
+    #expect(!attention.isTrimmable(after: 3))
+
+    let expectedTrim = length == 7 ? 3 : 0
+    #expect(rewindSpeculativePromptCache(caches, numTokens: 3) == expectedTrim)
+    #expect(convolution.offset == length - expectedTrim)
+    #expect(attention.offset == length - expectedTrim)
+    if expectedTrim > 0 {
+        #expect(convolution[0]?.asArray(Float.self) == [2, 3])
+        #expect(attention.state[0].asArray(Float.self) == [0, 1, 2, 3])
+    }
+}
 
 // MARK: - Helper
 
@@ -699,6 +784,36 @@ private final class ProtocolDefaultTrimmabilityCache: KVCache {
         #expect(restored[4].state.isEmpty)
     }
 
+    @Test func testRotatingKVCacheStatePreservesRingStorageAfterWrap() {
+        let cache = RotatingKVCache(maxSize: 3)
+
+        for value in 0 ..< 5 {
+            let keys = MLXArray([Float(value)]).reshaped([1, 1, 1, 1])
+            let values = MLXArray([Float(value + 10)]).reshaped([1, 1, 1, 1])
+            _ = cache.update(keys: keys, values: values)
+        }
+
+        let state = cache.state
+        #expect(state.count == 2)
+        #expect(state[0].flattened().asArray(Float.self) == [3, 4, 2])
+        #expect(state[1].flattened().asArray(Float.self) == [13, 14, 12])
+    }
+
+    @Test func testRotatingKVCacheTemporalStatePreservesLogicalOrderAfterWrap() {
+        let cache = RotatingKVCache(maxSize: 3)
+
+        for value in 0 ..< 5 {
+            let keys = MLXArray([Float(value)]).reshaped([1, 1, 1, 1])
+            let values = MLXArray([Float(value + 10)]).reshaped([1, 1, 1, 1])
+            _ = cache.update(keys: keys, values: values)
+        }
+
+        let state = cache.temporalState
+        #expect(state.count == 2)
+        #expect(state[0].flattened().asArray(Float.self) == [2, 3, 4])
+        #expect(state[1].flattened().asArray(Float.self) == [12, 13, 14])
+    }
+
     // MARK: - ArraysCache sparse slot round-trip
 
     @Test func testArraysCacheSparseSlots() throws {
@@ -911,6 +1026,36 @@ private final class ProtocolDefaultTrimmabilityCache: KVCache {
                 true, true, true, true, false,
                 true, true, true, true, true,
             ])
+    }
+
+    @Test func testArrayMaskSpansTheRetainedCacheWindow() throws {
+        let cache = RotatingKVCache(maxSize: 8)
+        _ = cache.update(
+            keys: MLXArray.ones([1, 1, 20, 2], dtype: .float32),
+            values: MLXArray.ones([1, 1, 20, 2], dtype: .float32))
+
+        let pending = MLXArray.ones([1, 5, 2], dtype: .float32)
+        let arrayMask: MLXArray? = createAttentionMask(h: pending, cache: [cache])
+        // 7 retained rows plus the 5 pending: the absolute offset (20) must
+        // not leak into the width.
+        #expect(arrayMask?.shape == [5, 12])
+
+        let (presentedKeys, _) = cache.update(
+            keys: MLXArray.ones([1, 1, 5, 2], dtype: .float32),
+            values: MLXArray.ones([1, 1, 5, 2], dtype: .float32))
+        #expect(arrayMask?.dim(-1) == presentedKeys.dim(2))
+    }
+
+    @Test func testArrayMaskKeepsOffsetWidthForUnboundedCaches() throws {
+        let cache = KVCacheSimple()
+        _ = cache.update(
+            keys: MLXArray.ones([1, 1, 3, 2], dtype: .float32),
+            values: MLXArray.ones([1, 1, 3, 2], dtype: .float32))
+
+        let arrayMask: MLXArray? = createAttentionMask(
+            h: MLXArray.ones([1, 5, 2], dtype: .float32), cache: [cache])
+        // A cache that never evicts keeps every token: width stays offset + n.
+        #expect(arrayMask?.shape == [5, 8])
     }
 
     @Test func testSSMMaskUsesSharedMambaMetadataPath() throws {
@@ -1623,6 +1768,30 @@ private final class ProtocolDefaultTrimmabilityCache: KVCache {
         #expect(relativeRMSError(cachedValues, values) < 0.5)
     }
 
+    @Test func testVarianceNormalizedKVCacheExposesLiveKeyValues() throws {
+        let cache = VarianceNormalizedKVCache(
+            tileSize: 32, keyBits: 4, valueBits: 4, sinkhornIterations: 2)
+        #expect(cache.currentKeyValues() == nil)
+
+        let keys = MLXRandom.normal([1, 1, 40, 32]).asType(.float16)
+        let values = MLXRandom.normal([1, 1, 40, 32]).asType(.float16)
+        let (cachedKeys, cachedValues) = cache.update(keys: keys, values: values)
+        let live = try #require(cache.currentKeyValues())
+        eval(cachedKeys, cachedValues, live.keys, live.values)
+
+        #expect(live.keys.shape == keys.shape)
+        #expect(live.values.shape == values.shape)
+        #expect(allClose(live.keys, cachedKeys, rtol: 0, atol: 0).item(Bool.self))
+        #expect(allClose(live.values, cachedValues, rtol: 0, atol: 0).item(Bool.self))
+        #expect(relativeRMSError(live.keys, keys) < 0.5)
+        #expect(relativeRMSError(live.values, values) < 0.5)
+
+        cache.trim(10)
+        let trimmed = try #require(cache.currentKeyValues())
+        #expect(trimmed.keys.dim(2) == 30)
+        #expect(trimmed.values.dim(2) == 30)
+    }
+
     @Test func testVarianceNormalizedKVCacheInnerStateHoldsTheStoredSlabs() throws {
         let cache = VarianceNormalizedKVCache(
             tileSize: 32, keyBits: 4, valueBits: 4, sinkhornIterations: 2)
@@ -1797,6 +1966,102 @@ private final class ProtocolDefaultTrimmabilityCache: KVCache {
             ])
     }
 
+    @Test(arguments: [
+        (headDim: 64, bits: 4, dtype: DType.float16),
+        (headDim: 64, bits: 8, dtype: DType.bfloat16),
+        (headDim: 128, bits: 4, dtype: DType.bfloat16),
+        (headDim: 128, bits: 8, dtype: DType.float16),
+    ])
+    func testQuantizedKVCachePrefillAttentionMatchesQuantizedMatmulPath(
+        headDim: Int, bits: Int, dtype: DType
+    ) {
+        // 64 queries over a 100-token quantized history take the dequantized fused route;
+        // it must agree with the quantized-matmul attention over the same cache contents
+        // and stay close to full-precision attention over the unquantized history.
+        let fusedCache = QuantizedKVCache(groupSize: 64, bits: bits)
+        let matmulCache = QuantizedKVCache(groupSize: 64, bits: bits)
+        let plainCache = KVCacheSimple()
+        let history = (
+            keys: deterministicTensor(shape: [1, 2, 100, headDim], salt: 40).asType(dtype),
+            values: deterministicTensor(shape: [1, 2, 100, headDim], salt: 41).asType(dtype)
+        )
+        for cache in [fusedCache, matmulCache] {
+            _ = cache.updateQuantized(keys: history.keys, values: history.values)
+        }
+        _ = plainCache.update(keys: history.keys, values: history.values)
+
+        let queries = deterministicTensor(shape: [1, 4, 64, headDim], salt: 42).asType(dtype)
+        let keys = deterministicTensor(shape: [1, 2, 64, headDim], salt: 43).asType(dtype)
+        let values = deterministicTensor(shape: [1, 2, 64, headDim], salt: 44).asType(dtype)
+        let scale = 1 / sqrt(Float(headDim))
+        #expect(usesDequantizedPrefillAttention(queries: queries, valueHeadDim: headDim))
+
+        let fused = attentionWithCacheUpdate(
+            queries: queries, keys: keys, values: values, cache: fusedCache,
+            scale: scale, mask: .causal)
+        let (quantizedKeys, quantizedValues) = matmulCache.updateQuantized(
+            keys: keys, values: values)
+        let viaMatmul = quantizedScaledDotProductAttention(
+            queries: queries, quantizedKeys: quantizedKeys, quantizedValues: quantizedValues,
+            scale: scale, mask: .causal, groupSize: 64, bits: bits)
+        let fullPrecision = attentionWithCacheUpdate(
+            queries: queries, keys: keys, values: values, cache: plainCache,
+            scale: scale, mask: .causal)
+        eval(fused, viaMatmul, fullPrecision)
+
+        #expect(fused.shape == [1, 4, 64, headDim])
+        #expect(fused.dtype == dtype)
+        #expect(relativeRMSError(fused, viaMatmul) < 1e-2)
+        #expect(relativeRMSError(fused, fullPrecision) < (bits == 4 ? 5e-2 : 1e-2))
+        #expect(fusedCache.offset == 164)
+    }
+
+    @Test func testAttentionKVStateQuantizedRouteSharesPrefillDispatch() {
+        // The state-based route (shared-KV layers) must make the same fused-versus-quantized
+        // decision as `attentionWithCacheUpdate`.
+        let stateCache = QuantizedKVCache(groupSize: 64, bits: 4)
+        let directCache = QuantizedKVCache(groupSize: 64, bits: 4)
+        let queries = deterministicTensor(shape: [1, 4, 64, 64], salt: 52)
+        let keys = deterministicTensor(shape: [1, 2, 64, 64], salt: 53)
+        let values = deterministicTensor(shape: [1, 2, 64, 64], salt: 54)
+        let scale = 1 / sqrt(Float(64))
+
+        let state = AttentionKVState.update(keys: keys, values: values, cache: stateCache)
+        guard case .quantized = state else {
+            Issue.record("expected a quantized attention state")
+            return
+        }
+        let viaState = state.attend(queries: queries, scale: scale, mask: .causal)
+        let direct = attentionWithCacheUpdate(
+            queries: queries, keys: keys, values: values, cache: directCache,
+            scale: scale, mask: .causal)
+        eval(viaState, direct)
+
+        #expect(state.sequenceLength == 64)
+        #expect(allClose(viaState, direct).item(Bool.self))
+    }
+
+    @Test func testDequantizedPrefillAttentionRouteGates() {
+        #expect(
+            !usesDequantizedPrefillAttention(
+                queries: deterministicTensor(shape: [1, 4, 1, 64], salt: 46), valueHeadDim: 64))
+        #expect(
+            !usesDequantizedPrefillAttention(
+                queries: deterministicTensor(shape: [1, 4, 63, 64], salt: 47), valueHeadDim: 64))
+        #expect(
+            usesDequantizedPrefillAttention(
+                queries: deterministicTensor(shape: [1, 4, 64, 64], salt: 48), valueHeadDim: 64))
+        // MLX runs head dim 256 unfused on most GPUs, so it keeps the quantized route.
+        #expect(
+            !usesDequantizedPrefillAttention(
+                queries: deterministicTensor(shape: [1, 4, 64, 256], salt: 49),
+                valueHeadDim: 256))
+        // MLA-style caches with narrower values than queries stay on the quantized route.
+        #expect(
+            !usesDequantizedPrefillAttention(
+                queries: deterministicTensor(shape: [1, 4, 64, 128], salt: 51), valueHeadDim: 64))
+    }
+
     @Test func testVarianceNormalizedKVCacheQuantizedTileAttentionSupportsGQA() {
         let nativeCache = VarianceNormalizedKVCache(
             tileSize: 32, keyBits: 4, valueBits: 4, sinkhornIterations: 2)
@@ -1894,6 +2159,30 @@ private final class ProtocolDefaultTrimmabilityCache: KVCache {
             nativeCache.metaState == [
                 "32", "1056", "4", "4", "2", "33", "0", "1", "float16", "float16",
             ])
+    }
+
+    @Test func testVarianceNormalizedKVCachePrefillAttentionMatchesMaterializedAttention() {
+        let nativeCache = VarianceNormalizedKVCache(
+            tileSize: 32, keyBits: 4, valueBits: 2, sinkhornIterations: 2)
+        let materializedCache = VarianceNormalizedKVCache(
+            tileSize: 32, keyBits: 4, valueBits: 2, sinkhornIterations: 2)
+        // 64 causal queries take the fused route over a slab, pending tiles and a raw tail.
+        let queries = deterministicTensor(shape: [1, 4, 64, 64], salt: 7)
+        let keys = deterministicTensor(shape: [1, 2, 1_090, 64], salt: 8)
+        let values = deterministicTensor(shape: [1, 2, 1_090, 64], salt: 9)
+        let scale = 1 / sqrt(Float(64))
+
+        let native = attentionWithCacheUpdate(
+            queries: queries, keys: keys, values: values, cache: nativeCache,
+            scale: scale, mask: .causal)
+        let (cachedKeys, cachedValues) = materializedCache.update(keys: keys, values: values)
+        let materialized = attentionWithCacheUpdate(
+            queries: queries, keys: cachedKeys, values: cachedValues, cache: nil,
+            scale: scale, mask: .causal)
+        eval(native, materialized)
+
+        #expect(native.shape == [1, 4, 64, 64])
+        #expect(relativeRMSError(native, materialized) < 1e-3)
     }
 
     @Test func testApplyAttentionMaskSuppressesBoolMaskedLogits() {

@@ -83,7 +83,7 @@ public struct Mistral3VLMConfiguration: Codable, Sendable {
     public var vocabSize: Int { _vocabSize ?? 32000 }
     public var spatialMergeSize: Int { _spatialMergeSize ?? 2 }
     public var multimodalProjectorBias: Bool { _multimodalProjectorBias ?? false }
-    public var eosTokenId: [Int]? { _eosTokenId }
+    public var eosTokenId: [Int]? { _eosTokenId?.values }
 
     private let _ignoreIndex: Int?
     private let _imageTokenIndex: Int?
@@ -93,7 +93,7 @@ public struct Mistral3VLMConfiguration: Codable, Sendable {
     private let _vocabSize: Int?
     private let _spatialMergeSize: Int?
     private let _multimodalProjectorBias: Bool?
-    private let _eosTokenId: [Int]?
+    private let _eosTokenId: IntOrIntArray?
 
     enum CodingKeys: String, CodingKey {
         case textConfig = "text_config"
@@ -198,7 +198,7 @@ private class Mistral3PatchMerger: Module {
 
         let tokensPerImage = patchSizes.map { $0.0 * $0.1 }
         let d = imageFeatures.dim(-1)
-        var features = imageFeatures.asType(.bfloat16)
+        var features = imageFeatures
 
         // Split the image features into chunks based on tokens per image
         var splitIndices: [Int] = []
@@ -283,11 +283,28 @@ private enum Language {
     // MARK: Llama 4 Attention Scaling
 
     static func getLlama4AttentionScale(
-        start: Int, stop: Int, beta: Float, maxPositionEmbeddings: Int
+        offset: RoPEOffset?, length: Int, beta: Float, maxPositionEmbeddings: Int
     ) -> MLXArray {
-        let positions = MLXArray(start ..< stop).asType(.float32)
+        guard beta != 0 else { return MLXArray.ones([length, 1]) }
+        let positions: MLXArray
+        let batched: Bool
+        switch offset {
+        case .batch(let offsets):
+            positions = MLX.maximum(
+                (offsets[0..., .newAxis] + MLXArray(0 ..< length)[.newAxis]).asType(.float32), 0)
+            batched = true
+        case .scalar(let start):
+            let range = MLXArray(start ..< start + length).asType(.float32)
+            positions = start < 0 ? MLX.maximum(range, 0) : range
+            batched = false
+        case nil:
+            positions = MLXArray(0 ..< length).asType(.float32)
+            batched = false
+        }
         let scaling = 1 + beta * MLX.log(1 + MLX.floor(positions / Float(maxPositionEmbeddings)))
-        return expandedDimensions(scaling, axis: -1)
+        return batched
+            ? scaling[0..., .newAxis, 0..., .newAxis]
+            : expandedDimensions(scaling, axis: -1)
     }
 
     // MARK: Language Attention
@@ -303,6 +320,9 @@ private enum Language {
         @ModuleInfo(key: "k_proj") var wk: Linear
         @ModuleInfo(key: "v_proj") var wv: Linear
         @ModuleInfo(key: "o_proj") var wo: Linear
+
+        @ModuleInfo(key: "q_norm") var qNorm: RMSNorm?
+        @ModuleInfo(key: "k_norm") var kNorm: RMSNorm?
 
         let rope: RoPELayer
 
@@ -320,6 +340,13 @@ private enum Language {
             self._wk.wrappedValue = Linear(dim, nKVHeads * headDim, bias: false)
             self._wv.wrappedValue = Linear(dim, nKVHeads * headDim, bias: false)
             self._wo.wrappedValue = Linear(nHeads * headDim, dim, bias: false)
+
+            if config.useQkNorm {
+                self._qNorm.wrappedValue = RMSNorm(
+                    dimensions: headDim, eps: config.rmsNormEps)
+                self._kNorm.wrappedValue = RMSNorm(
+                    dimensions: headDim, eps: config.rmsNormEps)
+            }
 
             // Initialize RoPE using rope_parameters - rope_theta is required like in Python
             guard let ropeParams = config.ropeParameters,
@@ -348,13 +375,21 @@ private enum Language {
             var keys = wk(x)
             var values = wv(x)
 
-            queries = queries.reshaped(B, L, nHeads, -1).transposed(0, 2, 1, 3)
-            keys = keys.reshaped(B, L, nKVHeads, -1).transposed(0, 2, 1, 3)
+            queries = queries.reshaped(B, L, nHeads, -1)
+            keys = keys.reshaped(B, L, nKVHeads, -1)
+
+            if let qNorm, let kNorm {
+                queries = qNorm(queries)
+                keys = kNorm(keys)
+            }
+
+            queries = queries.transposed(0, 2, 1, 3)
+            keys = keys.transposed(0, 2, 1, 3)
             values = values.reshaped(B, L, nKVHeads, -1).transposed(0, 2, 1, 3)
 
-            let offset = cache?.offset ?? 0
-            queries = rope(queries, offset: offset)
-            keys = rope(keys, offset: offset)
+            let offset = cache?.ropeOffset
+            queries = applyRotaryPosition(rope, to: queries, offset: offset)
+            keys = applyRotaryPosition(rope, to: keys, offset: offset)
 
             queries = queries * attentionScale
 
@@ -386,7 +421,7 @@ private enum Language {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            down(silu(gate(x)) * up(x))
+            down(swiGLU(gate(x), up(x)))
         }
     }
 
@@ -473,7 +508,6 @@ private enum Language {
             }
 
             let cache = cache ?? []
-            let offset = cache.first?.offset ?? 0
 
             let faMask = createAttentionMask(h: h, cache: cache[faIndex])
 
@@ -488,8 +522,8 @@ private enum Language {
                 config.ropeParameters?["original_max_position_embeddings"]?.asInt()
                 ?? config.maxPositionEmbeddings ?? 4096
             let attentionScale = getLlama4AttentionScale(
-                start: offset,
-                stop: offset + h.dim(1),  // Use h's length (embeddings), not inputs (token IDs)
+                offset: cache.first?.ropeOffset,
+                length: h.dim(1),
                 beta: beta,
                 maxPositionEmbeddings: originalMaxPos
             ).asType(h.dtype)
@@ -526,6 +560,7 @@ private enum Language {
                 ?? Array(repeating: "full_attention", count: config.numHiddenLayers)
             return layerTypes.map { _ in config.numKeyValueHeads }
         }
+        var kvCacheStart: KVCacheStart { .deferred }
 
         /// Access to embed_tokens
         var embedTokens: Embedding {
@@ -576,7 +611,7 @@ private enum Language {
                 try makeHybridAttentionKVCache(
                     parameters: parameters,
                     slidingWindow: config.slidingWindow,
-                    usesSlidingWindow: layerType == "sliding_attention")
+                    usesSlidingWindow: layerType == "sliding_attention", start: .deferred)
             }
         }
     }
@@ -596,6 +631,7 @@ public class Mistral3VLM: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.vocabSize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public init(_ config: Mistral3VLMConfiguration) {
         self.config = config
@@ -1101,10 +1137,9 @@ public struct Mistral3VLMProcessor: UserInputProcessor {
         }
 
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-        let mask = ones(like: promptArray)
 
         return LMInput(
-            text: .init(tokens: promptArray, mask: mask),
+            text: .init(tokens: promptArray),
             image: .init(pixels: preprocessResult.pixels, frames: preprocessResult.frames)
         )
     }

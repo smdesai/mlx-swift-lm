@@ -49,6 +49,9 @@ public final class GuidedGenerationDiagnosticSink: @unchecked Sendable {
     /// Number of required-tool reasoning close boundaries observed.
     public private(set) var toolReasoningCloseCount = 0
 
+    /// How many prompt tokens a restored prompt-cache snapshot already held.
+    public private(set) var reusedPromptTokenCount = 0
+
     private let cancelAfterEmitCount: Int?
     private let cancelOnToolReasoningClose: Bool
 
@@ -68,6 +71,10 @@ public final class GuidedGenerationDiagnosticSink: @unchecked Sendable {
 
     public func recordFastForwardToken(_ id: Int) {
         fastForwardTokenIDs.append(id)
+    }
+
+    public func recordReusedPromptTokens(_ count: Int) {
+        reusedPromptTokenCount = count
     }
 
     public func recordTermination(grammarTerminated: Bool, generatedTokenCount: Int) {

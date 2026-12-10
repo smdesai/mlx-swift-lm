@@ -7,8 +7,8 @@ import MLXLMCommon
 ///
 /// When the grammar forces deterministic tokens (e.g. JSON structural
 /// characters `{`, `}`, `,`, `:`), they're fed through the model one at
-/// a time to update the KV cache. Each pass uses the optimized T_q=1
-/// Metal kernel.
+/// a time to update the KV cache, after the sampled token that preceded
+/// them. Each pass uses the optimized T_q=1 Metal kernel.
 ///
 /// The loop overlaps grammar mask computation (CPU) with the model forward
 /// pass (GPU). After committing a token, the grammar state is ready for the
@@ -20,10 +20,7 @@ import MLXLMCommon
 /// KV cache.
 public enum GuidedGenerationLoop {
 
-    private static let logger = Logger(
-        subsystem: "com.apple.FoundationModels-MLX",
-        category: "GuidedGenerationLoop"
-    )
+    private static let logger = MLXLogger(label: "GuidedGenerationLoop")
 
     /// Result of a single generation step.
     enum StepResult {
@@ -75,9 +72,24 @@ public enum GuidedGenerationLoop {
     ///     Used by the run tracker to detect consecutive whitespace runs.
     ///   - diagnosticLog: When true, flush the grammar constraint's diagnostic
     ///     logs after the run completes. Defaults to false.
+    ///   - logitProcessor: Optional processor, such as
+    ///     `GenerateParameters.processor()` for repetition, presence and
+    ///     frequency penalties. It processes the raw logits before the grammar
+    ///     mask. As in `TokenIterator`, `didSample` sees every sampled token,
+    ///     including a stop token, and `didEmit` every token in the output.
+    ///     Fast-forward tokens get both calls but are not processed or sampled.
+    ///   - logitSampler: Sampler applied to the masked logits, such as
+    ///     `GenerateParameters.sampler()` for temperature, top-p, top-k and
+    ///     min-p. Nil samples greedily.
     ///   - prefill: Prompt prefill parameters (step size, chunking strategy,
     ///     progress callback). Defaults to a 512-token step with balanced
     ///     chunking.
+    ///   - promptCache: Snapshots of earlier prompts to continue from, and where
+    ///     this one's are kept. When set, a prompt of tokens alone (no media, no
+    ///     mask) starts from the longest snapshot it extends, reads only the rest,
+    ///     and leaves two snapshots: a checkpoint where it parts from an earlier
+    ///     prompt (when the store asks for one) and the whole prompt, taken before
+    ///     the first generated token. Nil reads every prompt in full, as before.
     ///   - emit: Callback for each text delta. Return `false` to stop.
     /// - Returns: Total number of tokens generated (including FF tokens).
     /// - Throws: `GuidedGenerationError.incompleteOutput` if maxTokens is
@@ -101,7 +113,10 @@ public enum GuidedGenerationLoop {
         whitespaceBias: MLXArray? = nil,
         whitespaceTokenIDs: Set<Int> = [],
         diagnosticLog: Bool = false,
+        logitProcessor: (any LogitProcessor)? = nil,
+        logitSampler: (any LogitSampler)? = nil,
         prefill: PrefillParameters = .init(stepSize: PrefillParameters.defaultStepSize),
+        promptCache: PromptCacheStore? = nil,
         emit: (String) -> Bool
     ) throws -> Int {
         let model = context.model
@@ -112,10 +127,47 @@ public enum GuidedGenerationLoop {
             kvGroupSize: kvGroupSize,
             quantizedKVStart: quantizedKVStart)
         let kvCachePlan = try generationParameters.kvCachePlan()
-        let cacheStorage = try kvCachePlan.validated(
-            KVCacheStorage(
-                try model.newCache(parameters: generationParameters), plan: kvCachePlan))
+
+        // Prompt reuse covers a prompt of tokens alone: a snapshot can't stand for media.
+        let promptTokens: [Int]? =
+            promptCache != nil && input.image == nil && input.video == nil
+                && input.audio == nil && input.text.mask == nil
+            ? input.text.tokens.flattened().asType(.int32).asArray(Int32.self).map(Int.init)
+            : nil
+        let promptPlan = promptTokens.flatMap { promptCache?.plan(for: $0) }
+
+        let cacheStorage: KVCacheStorage
         var modelState: LMOutput.State?
+        var promptStart = 0
+        if let restored = promptPlan?.restored {
+            cacheStorage = try kvCachePlan.validated(restored.storage)
+            modelState = restored.state
+            promptStart = restored.tokens.count
+        } else {
+            cacheStorage = try kvCachePlan.validated(
+                KVCacheStorage(
+                    try model.newCache(parameters: generationParameters), plan: kvCachePlan))
+        }
+        if let promptTokens, let promptCache, let checkpoint = promptPlan?.checkpoint {
+            // Read up to where this prompt parts from an earlier one, and keep that: it's what
+            // the next conversation is likely to share.
+            modelState = try Self.read(
+                LMInput(tokens: input.text.tokens[.ellipsis, promptStart ..< checkpoint]),
+                model: model, storage: cacheStorage, state: modelState, prefill: prefill)
+            promptCache.save(
+                tokens: Array(promptTokens[..<checkpoint]), storage: cacheStorage,
+                state: modelState)
+            promptStart = checkpoint
+        }
+        diagnosticSink?.recordReusedPromptTokens(promptPlan?.reusedTokenCount ?? 0)
+        let promptInput =
+            promptStart == 0
+            ? input : LMInput(tokens: input.text.tokens[.ellipsis, promptStart...])
+
+        // The processor sees the whole prompt, the reused part included, as without reuse.
+        var processor = logitProcessor
+        processor?.prompt(input.text.tokens)
+        defer { processor?.finalizeGeneration() }
 
         // Build EOS token set
         let stopTokenIDs = Self.buildStopTokenIDs(
@@ -125,9 +177,9 @@ public enum GuidedGenerationLoop {
 
         // Prefill prompt and get first set of logits
         var logits: MLXArray
-        let inputLength = input.text.cacheSequenceLength
+        let inputLength = promptInput.text.cacheSequenceLength
         switch try model.prepare(
-            input, cache: cacheStorage.cache, state: nil, prefill: prefill)
+            promptInput, cache: cacheStorage.cache, state: modelState, prefill: prefill)
         {
         case .tokens(let tokens):
             let remainingLength = tokens.cacheSequenceLength
@@ -136,7 +188,7 @@ public enum GuidedGenerationLoop {
                 "LanguageModel.prepare returned more tokens than it received")
             cacheStorage.commitProcessedTokens(inputLength - remainingLength)
             let result = model(
-                tokens[text: .newAxis], cache: cacheStorage.cache, state: nil)
+                tokens[text: .newAxis], cache: cacheStorage.cache, state: modelState)
             cacheStorage.commitProcessedTokens(remainingLength)
             modelState = result.state
             logits = result.logits
@@ -149,6 +201,12 @@ public enum GuidedGenerationLoop {
 
         try kvCachePlan.applyAndValidate(to: cacheStorage)
 
+        // The cache now represents exactly the prompt, with no generated token yet: keep it
+        // for the next request, which extends it.
+        if let promptTokens, let promptCache {
+            promptCache.save(tokens: promptTokens, storage: cacheStorage, state: modelState)
+        }
+
         var detokenizer = context.tokenizer.makeStreamingDetokenizer()
         var tokenCount = 0
         var grammarStopped = false
@@ -156,29 +214,7 @@ public enum GuidedGenerationLoop {
         var whitespaceTracker = WhitespaceRunTracker(whitespaceTokenIDs: whitespaceTokenIDs)
 
         // Pre-compute bias arrays used in the zone policy.
-        //
-        // eosPenalty: -10000 at each EOS/stop position. Used in the normal
-        // zone to prevent premature EOS at structurally incomplete states,
-        // and in the hard zone alongside closing token penalties.
-        //
-        // The EOS penalty is NOT applied in the soft zone. The grammar mask
-        // ensures structural validity (EOS only appears when JSON is
-        // structurally complete). Removing the penalty lets the model stop
-        // when output is structurally valid but semantically short, which
-        // is acceptable near the budget limit.
-        let eosPenalty: MLXArray? =
-            if let bias = closingBias {
-                {
-                    let biasLen = bias.shape[0]
-                    var penalty = [Float32](repeating: 0.0, count: biasLen)
-                    for eos in stopTokenIDs where eos >= 0 && eos < biasLen {
-                        penalty[eos] = -10000.0
-                    }
-                    return MLXArray(penalty)
-                }()
-            } else {
-                nil
-            }
+        let eosPenalty = Self.eosPenalty(closingBias: closingBias, stopTokenIDs: stopTokenIDs)
 
         let clock = ContinuousClock()
         let startInstant = clock.now
@@ -226,62 +262,26 @@ public enum GuidedGenerationLoop {
                 break
             }
 
-            // Zone policy for budget management:
-            //
-            //   Normal zone (tokenCount < maxTokens - completionReserve):
-            //     No bias. The grammar mask already gates EOS on
-            //     structural validity, so primitive schemas (e.g.
-            //     `{"type": "integer"}`, where the grammar allows EOS
-            //     after one digit) can stop naturally after one token,
-            //     without a bias layer on top.
-            //
-            //   Soft zone (completionReserve .. hardReserve tokens left):
-            //     Closing bias only (+200 EOS, +100 closing tokens). No EOS
-            //     penalty. The grammar mask ensures EOS only appears when JSON
-            //     is structurally valid, so removing the penalty lets the model
-            //     stop naturally. May produce shorter output for unbounded
-            //     schemas, which is acceptable this close to the budget.
-            //
-            //   Hard zone (hardReserve tokens left):
-            //     Penalize all non-closing tokens (-10000) AND EOS (-10000).
-            //     Forces the model to select closing tokens (}, ], ", digits)
-            //     that build up JSON structure. The grammar reaches a natural
-            //     stop state when JSON is complete. EOS is penalized because
-            //     the grammar may allow it at intermediate valid states before
-            //     all required fields are present.
-            //
-            // Only applied when the grammar's mask carries exclusions
-            // (`needsApply == true`). When false, the grammar is in an
-            // unconditional splice (all tokens forced by FF). Applying
-            // bias without a grammar mask can cause EOS selection before
-            // the grammar has accepted the output.
-            var activeBias: MLXArray? = nil
-            if mask.needsApply {
-                if let bias = closingBias {
-                    if hardReserve > 0 && tokenCount >= maxTokens - hardReserve {
-                        // Hard zone: force closing tokens, suppress everything else.
-                        var hardBias = which(bias .> 0, Float32(0.0), Float32(-10000.0))
-                        if let eosPenalty {
-                            hardBias = hardBias + eosPenalty
-                        }
-                        activeBias = hardBias
-                    } else if tokenCount >= maxTokens - completionReserve {
-                        // Soft zone: nudge toward closing tokens, no EOS penalty.
-                        activeBias = bias
-                    }
-                    // Normal zone: no bias. Grammar mask + natural EOS handle
-                    // termination. Intentionally leaves `activeBias == nil`.
-                }
-                if let wsBias = whitespaceBias, whitespaceTracker.isActive {
-                    activeBias = activeBias.map { $0 + wsBias } ?? wsBias
-                }
-            }
+            let activeBias = Self.zoneBias(
+                mask: mask, tokenCount: tokenCount, maxTokens: maxTokens,
+                completionReserve: completionReserve, hardReserve: hardReserve,
+                closingBias: closingBias, eosPenalty: eosPenalty,
+                whitespaceBias: whitespaceTracker.isActive ? whitespaceBias : nil)
             let token = applyMaskAndSample(
                 logits: logits,
                 maskArray: maskArray,
-                closingBias: activeBias
+                closingBias: activeBias,
+                logitProcessor: processor,
+                logitSampler: logitSampler
             )
             let tokenId = Int(token)
+
+            // A caller's sampler must not pick a token the grammar excludes.
+            if mask.needsApply && !maskAllows(mask, tokenId: tokenId, vocabSize: vocabSize) {
+                throw GrammarError.commitFailed(
+                    "the sampler chose token \(tokenId), which the grammar does not allow")
+            }
+            processor?.didSample(token: MLXArray([Int32(tokenId)]))
 
             // Track the sampled token for whitespace run detection.
             // Fast-forward tokens are NOT tracked (they are grammar-forced).
@@ -300,7 +300,7 @@ public enum GuidedGenerationLoop {
             // When `needsApply` IS true: if the grammar mask allowed
             // EOS (bit = 1), the grammar considers the output
             // acceptable. If the mask did NOT allow EOS,
-            // `applyMaskAndSample` set it to -inf, so argmax would not
+            // `applyMaskAndSample` set it to -inf, so the sampler could not
             // have selected it.
             if mask.needsApply {
                 if tokenId == context.tokenizer.unknownTokenId || stopTokenIDs.contains(tokenId) {
@@ -317,9 +317,24 @@ public enum GuidedGenerationLoop {
             // Commit to grammar
             let commitResult = try constraint.commitToken(Int32(token))
 
+            // Where the grammar excludes no token (free text, as before a
+            // `triggered_tags` trigger), the EOS check above is skipped and a
+            // stop token reaches the grammar, which accepts it as the end. It
+            // ends the output; it isn't part of it.
+            if commitResult.isTerminated && stopTokenIDs.contains(tokenId) {
+                if diagnosticLog {
+                    logger.info(
+                        "[GuidedGen] Stop reason: EOS accepted by grammar at token \(tokenCount)"
+                    )
+                }
+                grammarStopped = true
+                break
+            }
+
             diagnosticSink?.recordSampledToken(tokenId)
             // Yield the sampled token
             detokenizer.append(token: tokenId)
+            processor?.didEmit(token: tokenId)
             if let text = detokenizer.next() {
                 accumulatedText += text
                 if !emit(text) {
@@ -372,8 +387,10 @@ public enum GuidedGenerationLoop {
                         shouldStopAfterFF = true
                         break
                     }
+                    processor?.didSample(token: MLXArray([ffToken]))
                     diagnosticSink?.recordFastForwardToken(Int(ffToken))
                     detokenizer.append(token: Int(ffToken))
+                    processor?.didEmit(token: Int(ffToken))
                     if let text = detokenizer.next() {
                         accumulatedText += text
                         if !emit(text) {
@@ -387,15 +404,17 @@ public enum GuidedGenerationLoop {
 
                 if shouldStopAfterFF { break }
 
-                // Process FF tokens one at a time to update KV cache.
+                // Feed the sampled token before its FF tokens, so later logits
+                // condition on the same tokens as the output.
                 // Batching (T_q > 1 with populated cache) triggers an MLX
                 // bug: scaledDotProductAttention in .causal mode creates a
                 // mask of shape (T_q, T_q) instead of (T_q, T_kv), causing
                 // a broadcast failure on models with global attention layers
                 // (e.g., Gemma 3). Single-token passes (T_q=1) use the
                 // optimized Metal kernel and skip the mask entirely.
-                for (i, ffToken) in ffTokens.enumerated() {
-                    let tokenInput = LMInput.Text(tokens: MLXArray([ffToken]))
+                let fedTokens = [Int32(tokenId)] + ffTokens
+                for (i, fedToken) in fedTokens.enumerated() {
+                    let tokenInput = LMInput.Text(tokens: MLXArray([fedToken]))
                     let result = model(
                         tokenInput[text: .newAxis],
                         cache: cacheStorage.cache.isEmpty ? nil : cacheStorage.cache,
@@ -404,7 +423,7 @@ public enum GuidedGenerationLoop {
                     cacheStorage.commitProcessedTokens(tokenInput.cacheSequenceLength)
                     modelState = result.state
                     // Only need logits from the last FF token
-                    if i == ffTokens.count - 1 {
+                    if i == fedTokens.count - 1 {
                         logits = result.logits
                     }
                 }
@@ -484,6 +503,29 @@ public enum GuidedGenerationLoop {
 
     // MARK: - Internal (visible for testing)
 
+    /// Reads `segment` into `storage` without sampling, for a checkpoint mid-prompt, and returns
+    /// the model state that goes with the cache afterwards.
+    static func read(
+        _ segment: LMInput, model: any LanguageModel, storage: KVCacheStorage,
+        state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> LMOutput.State? {
+        let length = segment.text.cacheSequenceLength
+        switch try model.prepare(segment, cache: storage.cache, state: state, prefill: prefill) {
+        case .tokens(let tokens):
+            let remaining = tokens.cacheSequenceLength
+            precondition(
+                remaining <= length, "LanguageModel.prepare returned more tokens than it received")
+            storage.commitProcessedTokens(length - remaining)
+            guard remaining > 0 else { return state }
+            let result = model(tokens[text: .newAxis], cache: storage.cache, state: state)
+            storage.commitProcessedTokens(remaining)
+            return result.state
+        case .logits(let result):
+            storage.commitProcessedTokens(length)
+            return result.state
+        }
+    }
+
     /// Build the set of token ids that terminate generation.
     ///
     /// Pulls from three sources, all carried by the `ModelConfiguration` and
@@ -501,7 +543,7 @@ public enum GuidedGenerationLoop {
     ///    some Gemma variants in `LLMModelFactory`). Callers needing extra
     ///    stop tokens add them here (via the model configuration), not as a
     ///    per-call argument.
-    static func buildStopTokenIDs(
+    package static func buildStopTokenIDs(
         tokenizer: any Tokenizer,
         configuration: ModelConfiguration
     ) -> Set<Int> {
@@ -517,7 +559,87 @@ public enum GuidedGenerationLoop {
         return stopTokenIDs
     }
 
-    /// Apply a *prebuilt* grammar mask and optional bias to logits, then argmax.
+    /// The EOS penalty of the zone policy (see `zoneBias`): -10000 at each EOS/stop position,
+    /// sized like `closingBias`; nil without one.
+    ///
+    /// Used in the hard zone alongside closing token penalties. It is NOT applied in the soft
+    /// zone: the grammar mask ensures structural validity (EOS only appears when JSON is
+    /// structurally complete), so leaving it out lets the model stop when output is structurally
+    /// valid but semantically short, which is acceptable near the budget limit.
+    static func eosPenalty(closingBias: MLXArray?, stopTokenIDs: Set<Int>) -> MLXArray? {
+        guard let bias = closingBias else { return nil }
+        let biasLen = bias.shape[0]
+        var penalty = [Float32](repeating: 0.0, count: biasLen)
+        for eos in stopTokenIDs where eos >= 0 && eos < biasLen {
+            penalty[eos] = -10000.0
+        }
+        return MLXArray(penalty)
+    }
+
+    /// The bias to sample the next token with, after `tokenCount` of `maxTokens` tokens.
+    ///
+    /// Zone policy for budget management:
+    ///
+    ///   Normal zone (tokenCount < maxTokens - completionReserve):
+    ///     No bias. The grammar mask already gates EOS on
+    ///     structural validity, so primitive schemas (e.g.
+    ///     `{"type": "integer"}`, where the grammar allows EOS
+    ///     after one digit) can stop naturally after one token,
+    ///     without a bias layer on top.
+    ///
+    ///   Soft zone (completionReserve .. hardReserve tokens left):
+    ///     Closing bias only (+200 EOS, +100 closing tokens). No EOS
+    ///     penalty. The grammar mask ensures EOS only appears when JSON
+    ///     is structurally valid, so removing the penalty lets the model
+    ///     stop naturally. May produce shorter output for unbounded
+    ///     schemas, which is acceptable this close to the budget.
+    ///
+    ///   Hard zone (hardReserve tokens left):
+    ///     Penalize all non-closing tokens (-10000) AND EOS (-10000).
+    ///     Forces the model to select closing tokens (}, ], ", digits)
+    ///     that build up JSON structure. The grammar reaches a natural
+    ///     stop state when JSON is complete. EOS is penalized because
+    ///     the grammar may allow it at intermediate valid states before
+    ///     all required fields are present.
+    ///
+    /// Only applied when the grammar's mask carries exclusions
+    /// (`needsApply == true`). When false, the grammar is in an
+    /// unconditional splice (all tokens forced by FF). Applying
+    /// bias without a grammar mask can cause EOS selection before
+    /// the grammar has accepted the output.
+    ///
+    /// `whitespaceBias` is added when given: the caller passes it only while its whitespace run
+    /// tracker is active.
+    static func zoneBias(
+        mask: MaskResult, tokenCount: Int, maxTokens: Int, completionReserve: Int,
+        hardReserve: Int, closingBias: MLXArray?, eosPenalty: MLXArray?,
+        whitespaceBias: MLXArray?
+    ) -> MLXArray? {
+        guard mask.needsApply else { return nil }
+        var activeBias: MLXArray? = nil
+        if let bias = closingBias {
+            if hardReserve > 0 && tokenCount >= maxTokens - hardReserve {
+                // Hard zone: force closing tokens, suppress everything else.
+                var hardBias = which(bias .> 0, Float32(0.0), Float32(-10000.0))
+                if let eosPenalty {
+                    hardBias = hardBias + eosPenalty
+                }
+                activeBias = hardBias
+            } else if tokenCount >= maxTokens - completionReserve {
+                // Soft zone: nudge toward closing tokens, no EOS penalty.
+                activeBias = bias
+            }
+            // Normal zone: no bias. Grammar mask + natural EOS handle
+            // termination. Intentionally leaves `activeBias == nil`.
+        }
+        if let wsBias = whitespaceBias {
+            activeBias = activeBias.map { $0 + wsBias } ?? wsBias
+        }
+        return activeBias
+    }
+
+    /// Apply a *prebuilt* grammar mask and optional bias to logits, then sample: argmax unless
+    /// a sampler is given.
     ///
     /// The mask is built once per token in the eval loop's overlap window (see
     /// `buildMaskArray`) and passed in here, so this runs no `bitmaskToMLXArray`
@@ -530,14 +652,34 @@ public enum GuidedGenerationLoop {
     ///     tokens (no mask to apply).
     ///   - closingBias: Optional logit bias favoring closing tokens. Applied
     ///     after the grammar mask so masked-out tokens remain at -inf.
+    ///   - logitProcessor: Optional processor, applied before the grammar mask.
+    ///   - logitSampler: Sampler for the masked logits. Nil samples greedily.
     /// - Returns: The sampled token ID.
     static func applyMaskAndSample(
         logits rawLogits: MLXArray,
         maskArray: MLXArray?,
-        closingBias: MLXArray? = nil
+        closingBias: MLXArray? = nil,
+        logitProcessor: (any LogitProcessor)? = nil,
+        logitSampler: (any LogitSampler)? = nil
     ) -> UInt32 {
-        // Extract last-position logits: [batch, seq, vocab] -> [vocab]
-        var logits = rawLogits[0..., -1, 0...]
+        // Extract last-position logits: [batch, seq, vocab] -> [batch, vocab]
+        maskedSample(
+            logits: rawLogits[0..., -1, 0...], maskArray: maskArray, closingBias: closingBias,
+            logitProcessor: logitProcessor, logitSampler: logitSampler
+        ).item(UInt32.self)
+    }
+
+    /// `applyMaskAndSample`'s token, lazily, from last-position logits `[1, vocab]`: what a
+    /// batched row (`BatchedGuidedGeneration`) samples with, the same operations in the same
+    /// order.
+    static func maskedSample(
+        logits lastLogits: MLXArray,
+        maskArray: MLXArray?,
+        closingBias: MLXArray? = nil,
+        logitProcessor: (any LogitProcessor)? = nil,
+        logitSampler: (any LogitSampler)? = nil
+    ) -> MLXArray {
+        var logits = logitProcessor?.process(logits: lastLogits) ?? lastLogits
 
         if let maskArray {
             logits = logits + maskArray
@@ -560,9 +702,16 @@ public enum GuidedGenerationLoop {
             }
         }
 
-        // Grammar-constrained generation samples greedily by construction.
-        let sampled = argMax(logits, axis: -1)
-        return sampled.item(UInt32.self)
+        return logitSampler?.sample(logits: logits) ?? argMax(logits, axis: -1)
+    }
+
+    /// Whether `mask` allows `tokenId`. Ids at or beyond `vocabSize` are never
+    /// allowed, matching `bitmaskToMLXArray`.
+    static func maskAllows(_ mask: MaskResult, tokenId: Int, vocabSize: Int) -> Bool {
+        guard tokenId >= 0, tokenId < vocabSize, tokenId / 32 < mask.mask.count else {
+            return false
+        }
+        return (UInt32(bitPattern: mask.mask[tokenId / 32]) >> UInt32(tokenId % 32)) & 1 == 1
     }
 
     /// Build the additive grammar-mask array for a freshly computed `MaskResult`,

@@ -108,6 +108,31 @@ print(output)  // valid JSON matching `schema`
 > `GrammarConstraint` from a background task before the user-visible request
 > removes the blocking window entirely.
 
+### Several requests at once
+
+`BatchedGuidedGeneration.run` runs independent requests, each with its own prompt,
+constraint and budget, as one batch on the GPU: each writes what
+`GuidedGenerationLoop.run` writes for it alone, and fails (or not) on its own.
+
+```swift
+let results = try BatchedGuidedGeneration.run(
+    requests: try inputs.map { input in
+        BatchedGuidedRequest(
+            input: input, constraint: try template.freshMatcher(), maxTokens: 256)
+    },
+    context: context,
+    vocabSize: grammarTokenizer.vocabSize
+) { request, delta in
+    outputs[request] += delta
+    return true
+}
+```
+
+Prompts are read in full (no `PromptCacheStore`), without KV-cache quantization or media.
+`MLXLanguageModel`'s `batching` adds rows to a running batch as requests arrive, and those rows
+continue from, and keep, prompt snapshots; rows that join together have their prompts read as one
+batch.
+
 ## Why it is bundled this way
 
 The engine is backed by [XGrammar](https://github.com/mlc-ai/xgrammar), which we vendor in-repo and compile here rather than depend on the official XGrammar Swift package. Compiling it ourselves lets us rename its C++ namespace so our copy cannot collide with any other XGrammar linked into the same binary. Anyone else who depends on XGrammar can link their own copy alongside ours, each working independently.

@@ -3,6 +3,36 @@
 import Foundation
 import MLX
 
+enum MTPInitializationError: Error, LocalizedError {
+    // Only emitted by the initial staging probe, before target prefill.
+    case unsupportedSpeculativeCache
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupportedSpeculativeCache:
+            "MTP speculative decoding requires a stageable main KV cache."
+        }
+    }
+}
+
+func batchedGreedyMTPVerification(
+    logits: MLXArray, draftTokens: MLXArray
+) -> (tokens: [Int], accepted: Int, finalToken: MLXArray) {
+    let targetTokens = argMax(logits, axis: -1)
+    // Materialize drafts and target samples together with one GPU readback.
+    let tokens = concatenated([draftTokens.asType(targetTokens.dtype), targetTokens])
+        .asArray(Int.self)
+    let numDraft = draftTokens.size
+    var accepted = 0
+    while accepted < numDraft, tokens[accepted] == tokens[numDraft + accepted] {
+        accepted += 1
+    }
+    return (
+        Array(tokens[numDraft ..< (numDraft + accepted + 1)]), accepted,
+        targetTokens[accepted].reshaped([1])
+    )
+}
+
 /// Generator of tokens using MTP (Multi-Token Prediction) speculative
 /// decoding.
 ///
@@ -14,7 +44,7 @@ import MLX
 /// method argument, with the target's last hidden state and per-`layer_type`
 /// shared K/V extracted from the ``LMOutput/State`` emitted by the target on
 /// the previous main-model call.
-/// If the drafter needs its own KV cache (Qwen MTP), that cache is owned by
+/// If the drafter needs its own KV cache (Qwen MTP or DSpark), that cache is owned by
 /// this iterator, prefilled over the shifted prompt, and reconciled against
 /// accepted target tokens after every verify pass; it is never stored on the
 /// shared drafter model.
@@ -27,6 +57,10 @@ import MLX
 /// iterator transparently switches into a
 /// single-token "passthrough" mode for the remainder of generation —
 /// a mid-generation capability loss never crashes or corrupts the stream.
+///
+/// At a nonzero temperature the drafter draws from the target sampler's distribution, and the
+/// verifier keeps each draft with the probability-ratio rule, so the emitted tokens follow the
+/// target's sampling distribution exactly.
 ///
 /// Port of `_speculative_walk` from mlx-vlm/generate.py at SHA `d49d428`,
 /// with no-mutation-during-eval idioms (state is threaded through method
@@ -45,9 +79,24 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     var mainCache: [KVCache] { mainCacheStorage.cache }
     var kvCachePlan: KVCachePlan { mainCacheStorage.plan }
     var drafterState: MTPDrafterState?
+    private var continuationToResume: MTPDrafterContinuation?
+    private var finalizedContinuation: MTPDrafterContinuation?
+
+    /// Hidden state of the final token currently represented by the target
+    /// cache. This is the architecture-neutral seam a resumable drafter uses
+    /// to bridge a later prompt suffix.
+    private var targetBoundaryHidden: MLXArray?
+    private var lastVerifyHidden: MLXArray?
+    private var lastVerifyStart = 0
+    private var lastVerifyAccepted = 0
 
     var processor: LogitProcessor?
     let sampler: LogitSampler
+    let logProbabilityTopK: Int?
+    let logProbabilitySource: LogProbabilitySource
+
+    /// Log probabilities for the token returned by the most recent ``next()`` call.
+    public private(set) var lastLogProbabilities: DeferredTokenLogProbabilities?
 
     /// Sampler handed to ``MTPDrafterModel/draftBlock``: the base sampler,
     /// wrapped to mask suppressed token IDs when the target has any.
@@ -55,6 +104,13 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     /// draft of a suppressed token would always be rejected by the
     /// verifier, wasting draft slots.
     let draftSampler: LogitSampler
+
+    /// The draft sampler when the target samples at a nonzero temperature: drafts are then kept
+    /// with the probability-ratio rule, and the emitted tokens follow the target's distribution.
+    private let proposalSampler: DraftProposalSampler?
+
+    /// The sampler the drafter's own state updates draw with.
+    private var drafterSampler: any LogitSampler { proposalSampler ?? sampler }
 
     public var tokenCount: Int { telemetry.emittedTokenCount }
     public let maxTokens: Int?
@@ -64,6 +120,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     public let blockSize: Int
 
     private var pendingTokens = [Int]()
+    /// The verifier's log probabilities for `pendingTokens`, when requested.
+    private var pendingLogProbabilities = [DeferredTokenLogProbabilities]()
     private var pendingIndex = 0
     /// Number of pending tokens already represented by `mainCache`. The last
     /// verifier sample is not committed until a later forward pass.
@@ -106,6 +164,12 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         processor?.didEmit(token: token)
     }
 
+    /// Target-owned continuation state with transient MTP exchange values
+    /// removed. Model-owned anchors such as VLM M-RoPE deltas remain intact.
+    public var state: LMOutput.State? {
+        persistentTargetState(from: mainState)
+    }
+
     public mutating func discardGeneratedToken() {
         telemetry.discardGeneratedToken()
     }
@@ -131,35 +195,81 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         blockSize: Int,
         components: GenerationComponents = .init()
     ) throws {
-        precondition(
-            blockSize >= 2,
-            "MTPSpeculativeTokenIterator requires blockSize >= 2 (1 bonus + K-1 drafted)")
-        guard drafter.isCompatible(with: mainModel) else {
-            throw ModelFactoryError.invalidConfiguration(
-                "MTP drafter \(type(of: drafter)) is incompatible with target "
-                    + "\(type(of: mainModel))")
-        }
+        try drafter.validateCompatibility(with: mainModel)
 
         let kvCachePlan = try parameters.kvCachePlan()
-        let mainCache = try kvCachePlan.validated(
-            mainCache ?? (try mainModel.newCache(parameters: parameters)))
+        try self.init(
+            input: input,
+            mainModel: mainModel,
+            drafter: drafter,
+            mainCacheStorage: KVCacheStorage(
+                mainCache ?? (try mainModel.newCache(parameters: parameters)), plan: kvCachePlan),
+            parameters: parameters,
+            blockSize: blockSize,
+            components: components)
+    }
+
+    package init(
+        input: LMInput,
+        mainModel: any LanguageModel,
+        drafter: any MTPDrafterModel,
+        mainCacheStorage: KVCacheStorage,
+        mainState: LMOutput.State? = nil,
+        mtpContinuation: MTPDrafterContinuation? = nil,
+        parameters: GenerateParameters,
+        blockSize: Int,
+        components: GenerationComponents = .init()
+    ) throws {
+        try drafter.validateCompatibility(with: mainModel)
+
+        guard !mainModel.capabilities.contains(.blockDiffusion) else {
+            throw GenerateError.unsupportedSpeculativeDecoding(
+                String(describing: type(of: mainModel)))
+        }
+
+        guard blockSize >= 2 else {
+            throw KVCacheError(
+                message:
+                    "MTPSpeculativeTokenIterator requires blockSize >= 2 (1 bonus + K-1 drafted)"
+            )
+        }
+        let kvCachePlan = mainCacheStorage.plan
+        let mainCacheStorage = try kvCachePlan.validated(mainCacheStorage)
+        let mainCache = mainCacheStorage.cache
         self.y = input.text
         self.mainModel = mainModel
         self.drafter = drafter
 
-        self.mainCacheStorage = KVCacheStorage(mainCache, plan: kvCachePlan)
-        self.drafterState = (drafter as? any StatefulMTPDrafterModel)?
+        self.mainCacheStorage = mainCacheStorage
+        self.mainState = mainState
+        self.continuationToResume = mtpContinuation
+        self.drafterState =
+            mtpContinuation?.state
+            ?? (drafter as? any StatefulMTPDrafterModel)?
             .makeState(parameters: parameters)
 
         self.sampler = parameters.sampler()
+        self.logProbabilityTopK = parameters.logProbabilities.map { Swift.max($0, 0) }
+        self.logProbabilitySource = parameters.logProbabilitySource
         try components.validate(parameters: parameters)
         self.processor = components.logitProcessor(parameters: parameters, model: mainModel)
         // Draft proposals bypass the iterator's processor chain, so suppressed
         // ids have to be masked at the drafter's own sampler: a proposal the
         // verifier will always reject is a wasted speculation slot.
-        if let suppressor = makeSuppressTokensProcessor(model: mainModel) {
+        let suppressor = makeSuppressTokensProcessor(model: mainModel)
+        if let distribution = self.sampler as? any LogitDistributionSampler {
+            // Separate from the sampler's stream, which draws the first token from the same seed.
+            let proposalSampler = DraftProposalSampler(
+                distribution: distribution, suppressor: suppressor,
+                randomState: parameters.seed.map { MLXRandom.RandomState(seed: $0 &+ 1) }
+                    ?? MLXRandom.RandomState())
+            self.proposalSampler = proposalSampler
+            self.draftSampler = proposalSampler
+        } else if let suppressor {
+            self.proposalSampler = nil
             self.draftSampler = SuppressTokensSampler(base: self.sampler, suppressor: suppressor)
         } else {
+            self.proposalSampler = nil
             self.draftSampler = self.sampler
         }
 
@@ -177,31 +287,34 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         // Probe by opening a round at the width rounds will actually use and discarding it,
         // rather than duplicating the leaf classification as a predicate that could drift from
-        // it. Qwen's hybrid cache is the one typed exception: its target advertises a bounded
-        // recurrent checkpoint and performs the round in place.
+        // it. Hybrid targets with bounded recurrent rollback are the typed
+        // exception and perform the round in place.
         let nativeRewindDepth =
             (mainModel as? any SpeculativeCacheRewindModel)?
             .maximumNativeTargetCacheRewind ?? 0
         let usesNativeHybridRewind =
             nativeRewindDepth >= effectiveBlockSize - 1
             && mainCache.contains { $0 is MambaCache }
-            && mainCache.allSatisfy { $0.isTrimmable || $0 is MambaCache }
+            && mainCache.allSatisfy {
+                $0 is MambaCache || $0.isTrimmable(after: effectiveBlockSize)
+            }
         if !usesNativeHybridRewind {
             guard
                 let probe = self.mainCacheStorage.beginRound(
                     maximumPositions: effectiveBlockSize)
             else {
-                throw KVCacheError(
-                    message: "MTP speculative decoding requires a stageable main KV cache.")
+                throw MTPInitializationError.unsupportedSpeculativeCache
             }
             self.mainCacheStorage.rollback(probe)
         }
 
         let prefillStart = Date.timeIntervalSinceReferenceDate
         var mtpPrefill = parameters.prefill
-        if drafter.requiresPromptPrefill {
+        let preservesChunking =
+            (mainModel as? any MTPChunkedPromptPrefillModel)?.supportsChunkedPromptPrefill ?? false
+        if (drafter.requiresPromptPrefill || continuationToResume != nil) && !preservesChunking {
             // The target must expose one hidden row per prompt token so a
-            // private Qwen MTP cache can be filled with the shifted prompt.
+            // private MTP cache can be filled or resumed over the suffix.
             // Until model-specific chunk aggregation is available, use the
             // reference single-forward computation for this architecture.
             mtpPrefill.stepSize = Int.max
@@ -213,7 +326,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         if drafter.requiresGreedySampling, parameters.temperature != 0 {
             switchToPassthrough(
                 reason:
-                    "Qwen MTP currently requires temperature == 0; generating without speculation"
+                    "the selected block drafter requires temperature == 0; generating without speculation"
             )
         }
     }
@@ -246,16 +359,19 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         processor?.prompt(input.text.tokens)
         prefill.prefix?(mainCacheStorage.processedTokenCount)
         let inputLength = input.text.cacheSequenceLength
+        let cachePositionBeforePrefill = mainCacheStorage.processedTokenCount
+        let needsFullPromptHidden = drafter.requiresPromptPrefill || continuationToResume != nil
 
-        var prefillState = LMOutput.State()
+        let persistentState = persistentTargetState(from: mainState)
+        var prefillState = persistentState ?? LMOutput.State()
         prefillState[mtpEmitFlagKey] = true
-        // Note: the drafter is primed via an explicit follow-up forward call
-        // after prefill (one position, the bonus token) rather than by
-        // passing `prefillState` into `prepare` — the emit flag is meant for
-        // exactly one position, not the whole prompt.
+        prefillState[mtpTargetLayerIdsKey] = drafter.targetLayerIds
+        // Stateful drafters and warm continuations need one hidden row per
+        // prompt token, so their `prepare` call receives the emit flag. Other
+        // drafters are primed by the explicit one-token follow-up below.
 
         let incomingPrefillState: LMOutput.State? =
-            drafter.requiresPromptPrefill ? prefillState : nil
+            needsFullPromptHidden ? prefillState : persistentState
         switch try mainModel.prepare(
             input, cache: mainCache, state: incomingPrefillState, prefill: prefill)
         {
@@ -270,8 +386,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             // produce the bonus token AND prime drafter state.
             let result = mainModel(y[text: .newAxis], cache: mainCache, state: prefillState)
             mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
-            var logits = result.logits[0..., -1, 0...]
-            logits = processor?.process(logits: logits) ?? logits
+            let modelLogits = result.logits[0..., -1, 0...]
+            let logits = processor?.process(logits: modelLogits) ?? modelLogits
             let token = sampler.sample(logits: logits)
             processor?.didSample(token: token)
             y = .init(tokens: token)
@@ -292,6 +408,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             // equivalent autoregressive run, violating speculative
             // decoding's bit-exact-equivalence-to-greedy guarantee.
             pendingTokens.append(token.item(Int.self))
+            recordLogProbabilities(of: [token], model: [modelLogits], processed: [logits])
 
             // the model reported per-chunk progress; the bonus forward above
             // consumed the remainder of the prompt
@@ -303,8 +420,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             // themselves and return logits directly; their `state` here may
             // or may not carry drafter state depending on whether the model
             // override threads it.
-            var logits = prefillResult.logits[0..., -1, 0...]
-            logits = processor?.process(logits: logits) ?? logits
+            let modelLogits = prefillResult.logits[0..., -1, 0...]
+            let logits = processor?.process(logits: modelLogits) ?? modelLogits
             let token = sampler.sample(logits: logits)
             processor?.didSample(token: token)
             y = .init(tokens: token)
@@ -322,10 +439,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             // is one extra token's forward pass; acceptable. Skipped once the
             // snapshot has been refused: it exists only to obtain drafter
             // state, and this stream has stopped having a use for any.
-            if placeable,
+            let missingRequiredDrafterState =
                 mainState?[mtpLastHiddenStatesKey] == nil
-                    || mainState?[mtpSharedKVStatesKey] == nil
-            {
+                || (drafter.requiresSharedTargetKV
+                    && mainState?[mtpSharedKVStatesKey] == nil)
+            if placeable, missingRequiredDrafterState {
                 var primeState = mainState ?? prefillState
                 primeState[mtpEmitFlagKey] = true
                 let primed = mainModel(y[text: .newAxis], cache: mainCache, state: primeState)
@@ -341,8 +459,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 // Resample bonus from this forward's logits so the chain stays
                 // coherent at this position (the cache offset moves by 1, so
                 // we must re-pick the bonus from the new step's logits).
-                var newLogits = primed.logits[0..., -1, 0...]
-                newLogits = processor?.process(logits: newLogits) ?? newLogits
+                let newModelLogits = primed.logits[0..., -1, 0...]
+                let newLogits = processor?.process(logits: newModelLogits) ?? newModelLogits
                 let newToken = sampler.sample(logits: newLogits)
                 processor?.didSample(token: newToken)
                 y = .init(tokens: newToken)
@@ -353,27 +471,70 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 // to the first speculateRound.
                 pendingTokens.append(token.item(Int.self))
                 pendingTokens.append(newToken.item(Int.self))
+                recordLogProbabilities(
+                    of: [token, newToken], model: [modelLogits, newModelLogits],
+                    processed: [logits, newLogits])
                 committedPendingTokenCount = 1
             } else {
                 // Prefill state already carried drafter keys; the single
                 // bonus is the input to the first speculateRound.
                 pendingTokens.append(token.item(Int.self))
+                recordLogProbabilities(of: [token], model: [modelLogits], processed: [logits])
             }
         }
 
-        if drafter.requiresPromptPrefill,
-            let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
-            var currentDrafterState = drafterState,
-            let targetHidden = mainState?[mtpLastHiddenStatesKey]
-        {
-            let promptLength = input.text.tokens.dim(-1)
-            guard targetHidden.dim(1) >= promptLength else {
+        let promptLength = input.text.tokens.dim(-1)
+        if let targetHidden = mainState?[mtpLastHiddenStatesKey], targetHidden.dim(1) > 0 {
+            targetBoundaryHidden = targetHidden[0..., (-1)..., 0...]
+        }
+
+        if let continuation = continuationToResume {
+            defer { continuationToResume = nil }
+            guard continuation.targetProcessedTokenCount == cachePositionBeforePrefill,
+                let resumableDrafter = drafter as? any ResumableMTPDrafterModel,
+                var currentDrafterState = drafterState,
+                let suffixTargetHidden = mainState?[mtpLastHiddenStatesKey],
+                suffixTargetHidden.dim(1) >= promptLength
+            else {
                 switchToPassthrough(
                     reason:
-                        "target did not emit full prompt hidden states for Qwen MTP prefill"
+                        "MTP continuation is missing target suffix state or is not aligned; continuing without speculation"
                 )
                 return
             }
+
+            proposalSampler?.discardProposals()
+            let resumed = resumableDrafter.resumeDrafterState(
+                target: mainModel,
+                suffixTokens: input.text.tokens,
+                suffixTargetHidden: suffixTargetHidden[0..., ..<promptLength, 0...],
+                targetBoundaryHidden: continuation.targetBoundaryHidden,
+                firstBonus: y.tokens,
+                positionDeltas: mainState?[mtpPositionDeltasKey],
+                state: &currentDrafterState,
+                sampler: drafterSampler)
+            guard resumed else {
+                switchToPassthrough(
+                    reason:
+                        "MTP drafter refused the warm continuation; continuing without speculation"
+                )
+                return
+            }
+            drafterState = currentDrafterState
+        } else if drafter.requiresPromptPrefill {
+            guard cachePositionBeforePrefill == 0,
+                let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
+                var currentDrafterState = drafterState,
+                let targetHidden = mainState?[mtpLastHiddenStatesKey],
+                targetHidden.dim(1) >= promptLength
+            else {
+                switchToPassthrough(
+                    reason:
+                        "stateful MTP drafter cannot initialize from a warm target suffix; continuing without speculation"
+                )
+                return
+            }
+            proposalSampler?.discardProposals()
             statefulDrafter.prepareDrafterState(
                 target: mainModel,
                 promptTokens: input.text.tokens,
@@ -381,11 +542,15 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 firstBonus: y.tokens,
                 positionDeltas: mainState?[mtpPositionDeltasKey],
                 state: &currentDrafterState,
-                sampler: sampler)
+                sampler: drafterSampler)
             drafterState = currentDrafterState
-        } else if drafter.requiresPromptPrefill {
+        } else if cachePositionBeforePrefill > 0,
+            drafter is any StatefulMTPDrafterModel
+        {
             switchToPassthrough(
-                reason: "target did not emit drafter state for Qwen MTP prompt prefill")
+                reason:
+                    "stateful MTP drafter has no warm continuation; continuing without speculation"
+            )
         }
 
         try kvCachePlan.applyAndValidate(to: mainCacheStorage)
@@ -409,8 +574,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
             let draftBudget = Swift.min(remaining - 1, blockSize - 1)
             guard draftBudget > 0 else {
-                if let token = passthroughStep() {
-                    pendingTokens.append(token)
+                if let step = passthroughStep(maintainingDrafterState: true) {
+                    pendingTokens.append(step.token)
+                    if let logProbabilities = step.logProbabilities {
+                        pendingLogProbabilities.append(logProbabilities)
+                    }
                 }
                 return
             }
@@ -431,16 +599,17 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             return
         }
 
-        // Attention-only targets verify through a staged round. Qwen's hybrid target instead
-        // checkpoints its recurrent entries and rewinds them in place; the typed capability and
-        // cache topology keep that exception fail-closed.
+        // Attention-only targets verify through a staged round. Hybrid targets
+        // with bounded recurrent rollback rewind in place; the typed capability
+        // and cache topology keep that exception fail-closed.
         let nativeRewindDepth =
             (mainModel as? any SpeculativeCacheRewindModel)?
             .maximumNativeTargetCacheRewind ?? 0
+        // The full verify write must remain rewindable, including the committed bonus.
         let nativeHybridRewind =
             nativeRewindDepth >= numDraft
             && mainCache.contains { $0 is MambaCache }
-            && mainCache.allSatisfy { $0.isTrimmable || $0 is MambaCache }
+            && mainCache.allSatisfy { $0 is MambaCache || $0.isTrimmable(after: numDraft + 1) }
         let round =
             nativeHybridRewind
             ? nil : mainCacheStorage.beginRound(maximumPositions: numDraft + 1)
@@ -517,10 +686,22 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // draftTokens shape [B, numDraft] -> flatten to [numDraft].
         let flatDraftTokens = draftTokens.flattened()
 
+        // A drafter draws every draft through the sampler, or none: then it drafts without
+        // drawing, and each proposal is the draft itself.
+        let proposal = proposalSampler?.takeProposals()
+        guard proposal.map({ $0.dim(0) == numDraft }) ?? true else {
+            if let round { mainCacheStorage.rollback(round) }
+            switchToPassthrough(
+                reason: "MTP drafter drew a different number of proposals than it drafted; "
+                    + "continuing without speculation")
+            return
+        }
+
         // Verify pass: main model evaluates [bonus, draft_1, ..., draft_numDraft]
         // in one forward call, emitting state for next round.
         var verifyState = state
         verifyState[mtpEmitFlagKey] = true
+        verifyState[mtpTargetLayerIdsKey] = drafter.targetLayerIds
         let verifyTokens = concatenated([bonusToken, flatDraftTokens])
         let verifyInput = LMInput.Text(tokens: verifyTokens)
         let verifyStart = verifyInput.tokens.dim(0) - (numDraft + 1)
@@ -531,43 +712,79 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         let mainLogits = mainResult.logits
         mainState = mainResult.state
 
-        eval(flatDraftTokens)
-        let draftTokensList = flatDraftTokens.asArray(Int.self)
-
         var accepted = 0
-        var finalToken: MLXArray?
-        for i in 0 ..< numDraft {
-            var logits = mainLogits[0..., verifyStart + i, 0...]
-            logits = processor?.process(logits: logits) ?? logits
-            let targetToken = sampler.sample(logits: logits)
-            eval(targetToken)
-            let targetTokenValue = targetToken.item(Int.self)
-            processor?.didSample(token: targetToken)
-            pendingTokens.append(targetTokenValue)
-            guard targetTokenValue == draftTokensList[i] else {
-                finalToken = targetToken
-                break
-            }
-            accepted += 1
-        }
+        let emittedFinalToken: MLXArray
+        // Other processors can depend on didSample updates between rows.
+        if sampler is ArgMaxSampler, processor == nil || processor is SuppressTokensProcessor {
+            let modelLogits = mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...]
+            let logits = processor?.process(logits: modelLogits) ?? modelLogits
+            let result = batchedGreedyMTPVerification(
+                logits: logits, draftTokens: flatDraftTokens)
+            pendingTokens.append(contentsOf: result.tokens)
+            accepted = result.accepted
+            recordLogProbabilities(
+                of: [MLXArray(result.tokens)], model: [modelLogits[0 ..< (accepted + 1)]],
+                processed: [logits[0 ..< (accepted + 1)]])
+            emittedFinalToken = result.finalToken
+        } else if let proposalSampler {
+            (accepted, emittedFinalToken) = verifyBySpeculativeSampling(
+                logits: mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...],
+                drafts: flatDraftTokens, proposal: proposal, sampler: proposalSampler)
+        } else {
+            eval(flatDraftTokens)
+            let draftTokensList = flatDraftTokens.asArray(Int.self)
 
-        // Only the all-accepted path samples the bonus row. On rejection the
-        // mismatching target sample above is already the emitted correction.
-        if finalToken == nil {
-            var logits = mainLogits[0..., verifyStart + accepted, 0...]
-            logits = processor?.process(logits: logits) ?? logits
-            let bonus = sampler.sample(logits: logits)
-            eval(bonus)
-            processor?.didSample(token: bonus)
-            pendingTokens.append(bonus.item(Int.self))
-            finalToken = bonus
+            var finalToken: MLXArray?
+            var emittedTokens = [MLXArray]()
+            var emittedLogits = [MLXArray]()
+            for i in 0 ..< numDraft {
+                var logits = mainLogits[0..., verifyStart + i, 0...]
+                logits = processor?.process(logits: logits) ?? logits
+                let targetToken = sampler.sample(logits: logits)
+                eval(targetToken)
+                let targetTokenValue = targetToken.item(Int.self)
+                processor?.didSample(token: targetToken)
+                pendingTokens.append(targetTokenValue)
+                emittedTokens.append(targetToken)
+                emittedLogits.append(logits)
+                guard targetTokenValue == draftTokensList[i] else {
+                    finalToken = targetToken
+                    break
+                }
+                accepted += 1
+            }
+
+            // Only the all-accepted path samples the bonus row. On rejection the
+            // mismatching target sample above is already the emitted correction.
+            if finalToken == nil {
+                var logits = mainLogits[0..., verifyStart + accepted, 0...]
+                logits = processor?.process(logits: logits) ?? logits
+                let bonus = sampler.sample(logits: logits)
+                eval(bonus)
+                processor?.didSample(token: bonus)
+                pendingTokens.append(bonus.item(Int.self))
+                emittedTokens.append(bonus)
+                emittedLogits.append(logits)
+                finalToken = bonus
+            }
+            recordLogProbabilities(
+                of: emittedTokens,
+                model: [mainLogits[0, verifyStart ..< (verifyStart + emittedTokens.count), 0...]],
+                processed: emittedLogits)
+            emittedFinalToken = finalToken!
         }
-        let emittedFinalToken = finalToken!
         committedPendingTokenCount = accepted
 
         proposedCount += numDraft
         acceptedCount += accepted
         lastRoundAccepted = accepted
+        if let verifyHidden = mainResult.state?[mtpLastHiddenStatesKey] {
+            lastVerifyHidden = verifyHidden
+            lastVerifyStart = verifyStart
+            lastVerifyAccepted = accepted
+            targetBoundaryHidden =
+                verifyHidden[0..., (verifyStart + accepted) ..< (verifyStart + accepted + 1), 0...]
+        }
         telemetry.recordRound(
             drafted: numDraft,
             accepted: accepted,
@@ -578,6 +795,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
             var currentDrafterState = drafterState
         {
+            proposalSampler?.discardProposals()
             statefulDrafter.commitDrafterState(
                 target: mainModel,
                 targetHidden: mainResult.state?[mtpLastHiddenStatesKey] ?? lastHidden,
@@ -586,7 +804,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                 finalToken: emittedFinalToken,
                 positionDeltas: mainResult.state?[mtpPositionDeltasKey],
                 state: &currentDrafterState,
-                sampler: sampler)
+                sampler: drafterSampler)
             drafterState = currentDrafterState
         }
 
@@ -602,9 +820,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                     rewound == rejected,
                     "Target advertised native speculative rewind depth \(nativeRewindDepth), but rewound \(rewound) of \(rejected) positions"
                 )
-                // Qwen MTP-1: attention KV trims one token while every GDN
-                // cache restores the state captured after the committed bonus.
-                // The target's 9B weights are not replayed on rejection.
+                // Rewind attention and recurrent state together. Checkpointed
+                // recurrent caches restore an atomic step; bounded trimmable
+                // recurrent caches can discard a wider rejected suffix.
                 mainCacheStorage.commitProcessedTokens(accepted + 1)
             }
             snapshotPlaced = reconcileSharedKVState(
@@ -633,6 +851,84 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         y = .init(tokens: emittedFinalToken)
     }
 
+    /// Keeps each draft with the probability-ratio rule and queues the kept drafts and the token
+    /// after them, so the emitted tokens follow the target's sampling distribution exactly.
+    ///
+    /// - Parameters:
+    ///   - rows: the verify logits `[numDraft + 1, V]`.
+    ///   - drafts: the `numDraft` draft tokens.
+    ///   - proposal: the distributions the drafts were drawn from, or `nil` when the drafter
+    ///     drafted without drawing.
+    /// - Returns: the number of kept drafts, and the correction or bonus token after them.
+    private mutating func verifyBySpeculativeSampling(
+        logits rows: MLXArray, drafts: MLXArray, proposal: MLXArray?,
+        sampler proposals: DraftProposalSampler
+    ) -> (accepted: Int, finalToken: MLXArray) {
+        let numDraft = drafts.dim(0)
+        let proposal = proposal ?? deterministicProposal(drafts: drafts, width: rows.dim(-1))
+        let distribution = proposals.distribution
+        let randomState = proposals.randomState
+
+        // A stateless processor lets every row be decided with one readback.
+        if processor == nil || processor is SuppressTokensProcessor {
+            let logits = processor?.process(logits: rows) ?? rows
+            let target = distribution.logProbabilities(logits: logits)
+            let decisions = speculativeSamplingDecisions(
+                target: target[..<numDraft], proposal: proposal, drafts: drafts,
+                randomState: randomState)
+            let finals = concatenated([
+                decisions.corrections, categorical(target[numDraft...], key: randomState),
+            ])
+            let values = concatenated([
+                drafts.asType(.int32), decisions.kept.asType(.int32), finals.asType(.int32),
+            ]).asArray(Int.self)
+            let accepted = (0 ..< numDraft).first { values[numDraft + $0] == 0 } ?? numDraft
+            let tokens = Array(values[..<accepted]) + [values[2 * numDraft + accepted]]
+            pendingTokens.append(contentsOf: tokens)
+            recordLogProbabilities(
+                of: [MLXArray(tokens)], model: [rows[0 ..< (accepted + 1)]],
+                processed: [logits[0 ..< (accepted + 1)]])
+            return (accepted, finals[accepted ..< (accepted + 1)])
+        }
+
+        // Other processors see each emitted token before the next row.
+        let draftValues = drafts.asArray(Int.self)
+        var emittedTokens = [MLXArray]()
+        var emittedLogits = [MLXArray]()
+        func emit(_ token: MLXArray, value: Int, logits: MLXArray) {
+            processor?.didSample(token: token)
+            pendingTokens.append(value)
+            emittedTokens.append(token)
+            emittedLogits.append(logits)
+        }
+        defer {
+            recordLogProbabilities(
+                of: emittedTokens, model: [rows[..<emittedTokens.count]], processed: emittedLogits)
+        }
+        var accepted = 0
+        while true {
+            var logits = rows[accepted ..< (accepted + 1)]
+            logits = processor?.process(logits: logits) ?? logits
+            let target = distribution.logProbabilities(logits: logits)
+            guard accepted < numDraft else {
+                let bonus = categorical(target, key: randomState)
+                emit(bonus, value: bonus.item(Int.self), logits: logits)
+                return (accepted, bonus)
+            }
+            let draft = drafts[accepted ..< (accepted + 1)]
+            let decision = speculativeSamplingDecisions(
+                target: target, proposal: proposal[accepted ..< (accepted + 1)], drafts: draft,
+                randomState: randomState)
+            guard decision.kept.item(Bool.self) else {
+                let correction = decision.corrections
+                emit(correction, value: correction.item(Int.self), logits: logits)
+                return (accepted, correction)
+            }
+            emit(draft, value: draftValues[accepted], logits: logits)
+            accepted += 1
+        }
+    }
+
     /// Switch to single-token generation for the remainder of the stream.
     /// Sticky — once flipped, `next()` never returns to speculation.
     private mutating func switchToPassthrough(reason: String) {
@@ -647,6 +943,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         passthrough = true
         discardSpeculativePromptCacheCheckpoints(mainCache)
         mainState?[mtpEmitFlagKey] = false
+        mainState?[mtpTargetLayerIdsKey] = nil
         mainState?[mtpCacheCheckpointIndexKey] = nil
         mainState?[mtpLastHiddenStatesKey] = nil
         mainState?[mtpSharedKVStatesKey] = nil
@@ -655,23 +952,94 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         mainState?[mtpPositionDeltasKey] = nil
     }
 
-    /// One single-token forward step against the main model, used in
-    /// passthrough mode. The drafter is not invoked.
-    private mutating func passthroughStep() -> Int? {
+    /// One single-token forward step against the main model.
+    ///
+    /// Sticky passthrough leaves the drafter alone. A one-token generation
+    /// tail can instead advance stateful drafter state as an empty proposal,
+    /// preserving an exact continuation at the final target boundary.
+    private mutating func passthroughStep(
+        maintainingDrafterState: Bool = false
+    ) -> (token: Int, logProbabilities: DeferredTokenLogProbabilities?)? {
         if let maxTokens, tokenCount >= maxTokens { return nil }
 
-        let result = mainModel(y[text: .newAxis], cache: mainCache, state: mainState)
+        var stepState = mainState
+        if maintainingDrafterState {
+            stepState = stepState ?? LMOutput.State()
+            stepState?[mtpEmitFlagKey] = true
+        }
+        let result = mainModel(y[text: .newAxis], cache: mainCache, state: stepState)
         mainState = result.state
         mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
-        var logits = result.logits[0..., -1, 0...]
-        logits = processor?.process(logits: logits) ?? logits
+        let modelLogits = result.logits[0..., -1, 0...]
+        let logits = processor?.process(logits: modelLogits) ?? modelLogits
         let token = sampler.sample(logits: logits)
         processor?.didSample(token: token)
         eval(token)
         let tokenInt = token.item(Int.self)
+
+        if maintainingDrafterState,
+            let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
+            var currentDrafterState = drafterState,
+            let targetHidden = result.state?[mtpLastHiddenStatesKey],
+            targetHidden.dim(1) > 0
+        {
+            proposalSampler?.discardProposals()
+            statefulDrafter.commitDrafterState(
+                target: mainModel,
+                targetHidden: targetHidden,
+                draftTokens: MLXArray.zeros([0], dtype: token.dtype),
+                acceptedCount: 0,
+                finalToken: token,
+                positionDeltas: result.state?[mtpPositionDeltasKey],
+                state: &currentDrafterState,
+                sampler: drafterSampler)
+            drafterState = currentDrafterState
+            targetBoundaryHidden = targetHidden[0..., (-1)..., 0...]
+        } else if maintainingDrafterState,
+            drafter is any StatefulMTPDrafterModel
+        {
+            switchToPassthrough(
+                reason:
+                    "MTP drafter could not follow the final target-only token; continuation discarded"
+            )
+        }
+
         y = .init(tokens: token)
         kvCachePlan.apply(to: mainCacheStorage)
-        return tokenInt
+        return (
+            tokenInt,
+            DeferredTokenLogProbabilities.recording(
+                [token], from: [logProbabilitySource.logits(model: modelLogits, processed: logits)],
+                topK: logProbabilityTopK
+            ).first
+        )
+    }
+
+    /// Records the verifier's log probabilities for tokens just queued in `pendingTokens`.
+    private mutating func recordLogProbabilities(
+        of tokens: [MLXArray], model: [MLXArray], processed: [MLXArray]
+    ) {
+        pendingLogProbabilities += DeferredTokenLogProbabilities.recording(
+            tokens, from: logProbabilitySource.logits(model: model, processed: processed),
+            topK: logProbabilityTopK)
+    }
+
+    /// Returns the next queued token and makes its log probabilities current.
+    private mutating func dequeuePendingToken() -> Int {
+        lastLogProbabilities =
+            logProbabilityTopK == nil ? nil : pendingLogProbabilities[pendingIndex]
+        let token = pendingTokens[pendingIndex]
+        pendingIndex += 1
+        telemetry.recordGeneratedToken()
+        return token
+    }
+
+    /// Generates the next token with the main model alone and makes its log probabilities current.
+    private mutating func emitPassthroughStep() -> Int? {
+        guard let step = passthroughStep() else { return nil }
+        lastLogProbabilities = step.logProbabilities
+        telemetry.recordGeneratedToken()
+        return step.token
     }
 
     public mutating func next() -> Int? {
@@ -687,41 +1055,26 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // run. Rounds that flip passthrough mid-stream always clear the buffer
         // first, so this reordering is a no-op for them.
         if pendingIndex < pendingTokens.count {
-            let token = pendingTokens[pendingIndex]
-            pendingIndex += 1
-            telemetry.recordGeneratedToken()
-            return token
+            return dequeuePendingToken()
         }
 
         if passthrough {
-            if let token = passthroughStep() {
-                telemetry.recordGeneratedToken()
-                return token
-            }
-            return nil
+            return emitPassthroughStep()
         }
 
         // Run a new speculation round (may transition to passthrough).
         pendingTokens.removeAll(keepingCapacity: true)
+        pendingLogProbabilities.removeAll(keepingCapacity: true)
         pendingIndex = 0
         committedPendingTokenCount = 0
         autoreleasepool { speculateRound() }
 
         if pendingTokens.isEmpty {
             // speculateRound chose passthrough -- fall through.
-            if passthrough {
-                if let token = passthroughStep() {
-                    telemetry.recordGeneratedToken()
-                    return token
-                }
-            }
-            return nil
+            return passthrough ? emitPassthroughStep() : nil
         }
 
-        let token = pendingTokens[pendingIndex]
-        pendingIndex += 1
-        telemetry.recordGeneratedToken()
-        return token
+        return dequeuePendingToken()
     }
 
 }
@@ -732,7 +1085,11 @@ extension MTPSpeculativeTokenIterator: GenerationFinalizingTokenIterator {
         // A fully consumed all-accepted round can still retain the recurrent
         // checkpoint used for early-finalization rollback. Release it even
         // when no committed lookahead remains.
-        defer { discardSpeculativePromptCacheCheckpoints(mainCache) }
+        var discardedTargetTokens = 0
+        defer {
+            discardSpeculativePromptCacheCheckpoints(mainCache)
+            finalizeDrafterContinuation(discardedTargetTokens: discardedTargetTokens)
+        }
         let consumed = Swift.min(pendingIndex, committedPendingTokenCount)
         let lookahead = committedPendingTokenCount - consumed
         guard lookahead > 0 else { return }
@@ -750,11 +1107,76 @@ extension MTPSpeculativeTokenIterator: GenerationFinalizingTokenIterator {
             // A staged round keeps what a wrapped ring needs to undo committed lookahead exactly.
             rewound = mainCacheStorage.rewindLastRound(lookahead)
         }
+        discardedTargetTokens = rewound
+        if rewound == lookahead, let lastVerifyHidden {
+            let retainedAccepted = lastVerifyAccepted - lookahead
+            targetBoundaryHidden =
+                lastVerifyHidden[
+                    0...,
+                    (lastVerifyStart + retainedAccepted)
+                        ..< (lastVerifyStart + retainedAccepted + 1),
+                    0...
+                ]
+        } else if rewound != lookahead {
+            // The target cache itself remains authoritative, but there is no
+            // exact hidden-state witness from which a drafter may resume.
+            targetBoundaryHidden = nil
+        }
         // The only site that ignores the result, and the only one that can: the stream is over,
         // so nothing reads the snapshot after this. Everywhere else a refusal stops speculation.
         reconcileSharedKVState(
             &mainState, discarding: rewound,
             lengths: mainCacheStorage.emittedLength(forLeaf:))
+    }
+
+    private mutating func finalizeDrafterContinuation(discardedTargetTokens: Int) {
+        finalizedContinuation = nil
+        guard !passthrough else { return }
+        guard let resumableDrafter = drafter as? any ResumableMTPDrafterModel else { return }
+        guard mainCacheStorage.processedTokenCount > 0 else { return }
+        guard var currentDrafterState = drafterState, let targetBoundaryHidden else {
+            passthroughReason =
+                "MTP continuation boundary could not be normalized; continuation discarded"
+            return
+        }
+
+        guard
+            resumableDrafter.finalizeDrafterState(
+                target: mainModel,
+                targetBoundaryHidden: targetBoundaryHidden,
+                targetProcessedTokenCount: mainCacheStorage.processedTokenCount,
+                discardedTargetTokens: discardedTargetTokens,
+                positionDeltas: mainState?[mtpPositionDeltasKey],
+                state: &currentDrafterState)
+        else {
+            passthroughReason =
+                "MTP drafter state could not be normalized; continuation discarded"
+            return
+        }
+
+        // The continuation crosses back from the generation task only after
+        // all of its lazy MLX values have been settled.
+        var arrays = [targetBoundaryHidden]
+        arrays.append(contentsOf: currentDrafterState.cache.flatMap(\.state))
+        if let seedToken = currentDrafterState.seedToken { arrays.append(seedToken) }
+        if let seedHidden = currentDrafterState.seedHidden { arrays.append(seedHidden) }
+        eval(arrays)
+
+        drafterState = currentDrafterState
+        finalizedContinuation = MTPDrafterContinuation(
+            state: currentDrafterState,
+            targetBoundaryHidden: targetBoundaryHidden,
+            targetProcessedTokenCount: mainCacheStorage.processedTokenCount)
+    }
+}
+
+package protocol MTPDrafterContinuationProviding {
+    var mtpDrafterContinuation: MTPDrafterContinuation? { get }
+}
+
+extension MTPSpeculativeTokenIterator: MTPDrafterContinuationProviding {
+    package var mtpDrafterContinuation: MTPDrafterContinuation? {
+        finalizedContinuation
     }
 }
 
@@ -782,6 +1204,20 @@ extension MTPSpeculativeTokenIterator {
     @_spi(Testing) public var _processorForTesting: LogitProcessor? {
         processor
     }
+}
+
+/// Remove MTP's transient target↔drafter exchange values while retaining
+/// model-owned continuation state such as Qwen VLM M-RoPE anchors.
+private func persistentTargetState(from state: LMOutput.State?) -> LMOutput.State? {
+    guard var state else { return nil }
+    state[mtpEmitFlagKey] = nil
+    state[mtpCacheCheckpointIndexKey] = nil
+    state[mtpLastHiddenStatesKey] = nil
+    state[mtpSharedKVStatesKey] = nil
+    state[mtpSharedKVSourceIndicesKey] = nil
+    state[mtpSharedKVOffsetsKey] = nil
+    state[mtpPositionDeltasKey] = nil
+    return state.isEmpty ? nil : state
 }
 
 /// Bring the emitted MTP shared-K/V snapshot into line with what the cache actually kept.

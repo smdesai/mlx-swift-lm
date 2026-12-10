@@ -56,13 +56,10 @@ private enum Language {
             keys = keys.reshaped(B, L, args.kvHeads, -1).transposed(0, 2, 1, 3)
             values = values.reshaped(B, L, args.kvHeads, -1).transposed(0, 2, 1, 3)
 
-            if let cache {
-                queries = rope(queries, offset: cache.offset)
-                keys = rope(keys, offset: cache.offset)
-            } else {
-                queries = rope(queries)
-                keys = rope(keys)
-            }
+            // Each row's own position: a batch cache's `offset` is one value for every row.
+            let offset = cache?.ropeOffset
+            queries = applyRotaryPosition(rope, to: queries, offset: offset)
+            keys = applyRotaryPosition(rope, to: keys, offset: offset)
 
             let output = attentionWithCacheUpdate(
                 queries: queries,
@@ -174,6 +171,7 @@ private enum Language {
         @ModuleInfo var model: GemmaModel
 
         var kvHeads: [Int]
+        var kvCacheStart: KVCacheStart { .deferred }
 
         public init(_ args: PaliGemmaConfiguration.TextConfiguration) {
             self.model = GemmaModel(args)
@@ -528,6 +526,7 @@ public class PaliGemma: Module, VLMModel, KVCacheDimensionProvider {
 
     public var vocabularySize: Int { config.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     public var loraLayers: [Module] {
         languageModel.model.layers

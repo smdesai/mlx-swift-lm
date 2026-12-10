@@ -61,6 +61,19 @@ extension Tokenizer {
     }
 }
 
+extension Tokenizer {
+    /// The id of `text` when it is exactly one known token, or `nil`.
+    package func singleTokenID(for text: String) -> Int? {
+        if let id = convertTokenToId(text) {
+            guard id != unknownTokenId else { return nil }
+            return id
+        }
+        let encoded = encode(text: text, addSpecialTokens: false)
+        guard encoded.count == 1, encoded[0] != unknownTokenId else { return nil }
+        return encoded[0]
+    }
+}
+
 public enum TokenizerError: LocalizedError {
     case missingChatTemplate
 
@@ -166,9 +179,9 @@ public struct NaiveStreamingDetokenizer: StreamingDetokenizer {
             .prefix { $0 == $1 }.count
         let new = String(newSegment.unicodeScalars.dropFirst(common))
 
-        // if the new segment ends with REPLACEMENT CHARACTER this means
-        // that the token didn't produce a complete unicode character
-        if !isFinal, new.last == "\u{fffd}" {
+        // Hold incomplete UTF-8 ending in U+FFFD. Check the last scalar, not Character:
+        // a Prepend scalar merges with a following U+FFFD into one grapheme cluster.
+        if !isFinal, new.unicodeScalars.last == "\u{fffd}" {
             return nil
         }
 

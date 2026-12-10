@@ -73,6 +73,15 @@ private struct BookTripArgs {
     var traveler: Traveler
 }
 
+@available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+@Generable
+private struct SearchArgs {
+    @Guide(description: "What to look for.")
+    var query: String
+    @Guide(description: "How many results.")
+    var limit: Int?
+}
+
 /// Unit tests for the tool-calling schema and grammar builders.
 ///
 /// Covers both:
@@ -89,6 +98,15 @@ private struct BookTripArgs {
 ///   tool-call object. Shape-only assertions here; real-tokenizer compilation
 ///   is exercised by the integration suite (the byte-tokenizer used in these
 ///   unit tests doesn't define Qwen's `<tool_call>` special tokens).
+@available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+@Generable
+private struct CiteArgs {
+    @Guide(description: "The answer.")
+    var answer: String
+    @Guide(description: "Source ids.")
+    var sources: [String]
+}
+
 @Suite
 struct ToolCallingSchemaTests {
 
@@ -125,6 +143,10 @@ struct ToolCallingSchemaTests {
         let nameSchema = try #require(properties["name"] as? [String: Any])
         #expect(nameSchema["const"] as? String == "get_weather")
         #expect(properties["arguments"] != nil, "arguments schema must be nested verbatim")
+
+        let nameIndex = try #require(json.range(of: "\"name\":{")).lowerBound
+        let argumentsIndex = try #require(json.range(of: "\"arguments\":{")).lowerBound
+        #expect(nameIndex < argumentsIndex, "name must be generated before arguments")
     }
 
     @Test
@@ -452,6 +474,249 @@ struct ToolCallingSchemaTests {
         let expectedData = try JSONEncoder().encode(tool.parameters)
         let expectedSchema = try JSONSerialization.jsonObject(with: expectedData)
         #expect(try canonicalJSON(actualSchema) == canonicalJSON(expectedSchema))
+    }
+
+    // MARK: - XML Function Grammar
+
+    @Test
+    func xmlFunctionGrammarRejectsEmptyToolList() {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        #expect(throws: SchemaConverter.SchemaConversionError.noTools) {
+            _ = try SchemaConverter.encodeXMLFunctionToolCallingGrammar(tools: [], allowsText: true)
+        }
+    }
+
+    /// One tag per tool in the model's own call syntax, its parameters as `<parameter=…>` blocks
+    /// in the declared order (`origin` before `destination`, not alphabetical); at most one call,
+    /// and text allowed instead only with `allowsText`.
+    @Test(arguments: [true, false])
+    func xmlFunctionGrammarUsesTheModelsCallSyntax(allowsText: Bool) throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let weather = Transcript.ToolDefinition(
+            name: "get_weather", description: "Get weather",
+            parameters: WeatherArgs.generationSchema)
+        let bookTrip = Transcript.ToolDefinition(
+            name: "book_trip", description: "Books a trip",
+            parameters: BookTripArgs.generationSchema)
+
+        let grammar = try SchemaConverter.encodeXMLFunctionToolCallingGrammar(
+            tools: [weather, bookTrip], allowsText: allowsText)
+        let parsed = try parseAsDictionary(grammar)
+        #expect(parsed["type"] as? String == "structural_tag")
+        let format = try #require(parsed["format"] as? [String: Any])
+        #expect(format["type"] as? String == "triggered_tags")
+        #expect(format["triggers"] as? [String] == ["<tool_call>"])
+        #expect(format["at_least_one"] as? Bool == !allowsText)
+        #expect(format["stop_after_first"] as? Bool == true)
+        let tags = try #require(format["tags"] as? [[String: Any]])
+        #expect(
+            tags.map { $0["begin"] as? String }
+                == ["<tool_call>\n<function=get_weather>\n", "<tool_call>\n<function=book_trip>\n"])
+        for tag in tags {
+            #expect(tag["type"] as? String == "tag")
+            #expect(tag["end"] as? String == "\n</function>\n</tool_call>")
+            let content = try #require(tag["content"] as? [String: Any])
+            #expect(content["type"] as? String == "qwen_xml_parameter")
+            #expect(content["json_schema"] is [String: Any])
+        }
+        let origin = try #require(grammar.range(of: "\"origin\":")).lowerBound
+        let destination = try #require(grammar.range(of: "\"destination\":")).lowerBound
+        #expect(origin < destination, "parameters keep their declared order")
+    }
+
+    @Test
+    func xmlFunctionGrammarBoundsLists() throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let cite = Transcript.ToolDefinition(
+            name: "cite", description: "Cite sources", parameters: CiteArgs.generationSchema)
+        let parsed = try parseAsDictionary(
+            try SchemaConverter.encodeXMLFunctionToolCallingGrammar(tools: [cite], allowsText: true)
+        )
+        let format = try #require(parsed["format"] as? [String: Any])
+        let tag = try #require((format["tags"] as? [[String: Any]])?.first)
+        let schema = try #require(
+            (tag["content"] as? [String: Any])?["json_schema"] as? [String: Any])
+        let properties = try #require(schema["properties"] as? [String: Any])
+        let sources = try #require(properties["sources"] as? [String: Any])
+        #expect(sources["maxItems"] as? Int == SchemaConverter.toolCallListItemLimit)
+        let items = try #require(sources["items"] as? [String: Any])
+        #expect(items["maxLength"] as? Int == SchemaConverter.toolCallListStringLengthLimit)
+        let answer = try #require(properties["answer"] as? [String: Any])
+        #expect(answer["maxLength"] == nil, "only strings inside a list are bounded")
+    }
+
+    @Test(arguments: [true, false])
+    func xmlFunctionGrammarCompilesWithXGrammar(allowsText: Bool) throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let weather = Transcript.ToolDefinition(
+            name: "get_weather", description: "Get weather",
+            parameters: WeatherArgs.generationSchema)
+        let cite = Transcript.ToolDefinition(
+            name: "cite", description: "Cite sources", parameters: CiteArgs.generationSchema)
+        let grammar = try SchemaConverter.encodeXMLFunctionToolCallingGrammar(
+            tools: [weather, cite], allowsText: allowsText)
+        _ = try GrammarConstraint(
+            tokenizer: try makeByteTokenizer(), structuralTag: grammar, fastForward: false)
+    }
+
+    /// What xgrammar accepts, not just the JSON's shape: with `allowsText` the output may open
+    /// with text or end before any call; without it, it must open with the call and can't end
+    /// before one.
+    @Test(arguments: [true, false])
+    func xmlFunctionGrammarAllowsTextOnlyWhenAsked(allowsText: Bool) throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let weather = Transcript.ToolDefinition(
+            name: "get_weather", description: "Get weather",
+            parameters: WeatherArgs.generationSchema)
+        let grammar = try SchemaConverter.encodeXMLFunctionToolCallingGrammar(
+            tools: [weather], allowsText: allowsText)
+        let tokenizer = try makeByteTokenizer()
+        func constraint() throws -> GrammarConstraint {
+            try GrammarConstraint(tokenizer: tokenizer, structuralTag: grammar, fastForward: false)
+        }
+
+        let text = try constraint()
+        let acceptsText = (try? text.commitToken(Int32(UInt8(ascii: "I")))) != nil
+        #expect(acceptsText == allowsText)
+
+        let call = try constraint()
+        for byte in "<tool_call>\n<function=get_weather>\n".utf8 {
+            _ = try call.commitToken(Int32(byte))
+        }
+
+        let empty = try constraint()
+        let endsAtOnce = (try? empty.commitToken(Int32(tokenizer.vocabSize - 1))) != nil
+        #expect(endsAtOnce == allowsText, "end of sequence before any call")
+    }
+
+    // MARK: - Gemma 4 Grammar
+
+    /// One tag per tool in Gemma 4's call syntax, its arguments an EBNF grammar; at most one call,
+    /// and text allowed instead only with `allowsText`.
+    @Test(arguments: [true, false])
+    func gemma4GrammarUsesGemmasCallSyntax(allowsText: Bool) throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let grammar = try SchemaConverter.encodeGemma4ToolCallingGrammar(
+            tools: [
+                gemmaTool("get_weather", WeatherArgs.self),
+                gemmaTool("book_trip", BookTripArgs.self),
+            ],
+            allowsText: allowsText)
+        let format = try #require(try parseAsDictionary(grammar)["format"] as? [String: Any])
+        #expect(format["type"] as? String == "triggered_tags")
+        #expect(format["triggers"] as? [String] == ["<|tool_call>"])
+        #expect(format["at_least_one"] as? Bool == !allowsText)
+        #expect(format["stop_after_first"] as? Bool == true)
+        let tags = try #require(format["tags"] as? [[String: Any]])
+        #expect(
+            tags.map { $0["begin"] as? String }
+                == ["<|tool_call>call:get_weather", "<|tool_call>call:book_trip"])
+        for tag in tags {
+            #expect(tag["end"] as? String == "<tool_call|>")
+            let content = try #require(tag["content"] as? [String: Any])
+            #expect(content["type"] as? String == "grammar")
+            #expect((content["grammar"] as? String)?.hasPrefix("root ::= \"{\"") == true)
+        }
+        #expect(throws: SchemaConverter.SchemaConversionError.noTools) {
+            _ = try SchemaConverter.encodeGemma4ToolCallingGrammar(tools: [], allowsText: true)
+        }
+    }
+
+    /// Every kind of argument the tests' tools use, nested types (`$ref` into `$defs`) included.
+    @Test(arguments: [true, false])
+    func gemma4GrammarCompilesWithXGrammar(allowsText: Bool) throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        _ = try gemmaConstraint(allowsText: allowsText)
+    }
+
+    /// Calls written as Gemma writes them: strings delimited by `<|"|>`, numbers and lists bare,
+    /// nested objects with bare keys, keys in alphabetical order, an optional key left out or not.
+    @Test(arguments: [
+        #"<|tool_call>call:cite{answer:<|"|>Priya owns it.<|"|>,sources:[<|"|>note-falcon<|"|>,<|"|>note-heron<|"|>]}<tool_call|>"#,
+        #"<|tool_call>call:cite{answer:<|"|>None, sadly: {it's [unknown]}.<|"|>,sources:[]}<tool_call|>"#,
+        #"<|tool_call>call:add{a:2,b:-3}<tool_call|>"#,
+        #"<|tool_call>call:cite{answer:<|"|>x<|"|>,sources:[<|"|>"#
+            + String(repeating: "n", count: 200)
+            + #"<|"|>]}<tool_call|>"#,  // a list's strings aren't bounded
+        #"<|tool_call>call:search{query:<|"|>Falcon launch date<|"|>}<tool_call|>"#,
+        #"<|tool_call>call:search{limit:5,query:<|"|>Falcon<|"|>}<tool_call|>"#,
+        #"<|tool_call>call:book_trip{destination:<|"|>Austin<|"|>,origin:<|"|>Boston<|"|>,traveler:{age:41,name:<|"|>Priya<|"|>,passport:{country:<|"|>US<|"|>,number:<|"|>X1<|"|>}}}<tool_call|>"#,
+    ])
+    func gemma4GrammarAcceptsGemmasCalls(call: String) throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let constraint = try gemmaConstraint(allowsText: false)
+        #expect(commits(call, constraint), "\(call)")
+        #expect((try? constraint.commitToken(Int32(255))) != nil, "the call ends the output")
+    }
+
+    /// What the schema forbids is refused, at the byte where it goes wrong.
+    @Test(arguments: [
+        #"<|tool_call>call:cite{sources:"#,  // keys out of order: `answer` comes first
+        #"<|tool_call>call:cite{answer:<|"|>x<|"|>}"#,  // `sources` is required
+        #"<|tool_call>call:add{a:<|"|>"#,  // a string where an integer belongs
+        #"<|tool_call>call:add{a: "#,  // whitespace
+        #"<|tool_call>call:search{query:<|"|>x<|"|>,limit:"#,  // `limit` comes before `query`
+        #"<|tool_call>call:send_email{"#,  // not a tool
+        #"<|tool_call>call:cite{answer:<|"|>x<|"|>,sources:["#
+            + Array(repeating: #"<|"|>s<|"|>"#, count: 16).joined(separator: ",") + ",",  // a 17th item
+    ])
+    func gemma4GrammarHoldsArgumentsToTheSchema(prefix: String) throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        #expect(!commits(prefix, try gemmaConstraint(allowsText: false)), "\(prefix)")
+    }
+
+    /// Lists keep their item bound, but the strings in them aren't bounded: a bound costs seconds to
+    /// compile against Gemma's vocabulary (`boundingLists`). A bound the schema sets is kept.
+    @Test
+    func gemma4GrammarBoundsListItemsButNotTheirStrings() throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let grammar = try SchemaConverter.encodeGemma4ToolCallingGrammar(
+            tools: [gemmaTool("cite", CiteArgs.self)], allowsText: false)
+        #expect(grammar.contains("{0,\(SchemaConverter.toolCallListItemLimit - 1)}"))
+        #expect(!grammar.contains("{0,\(SchemaConverter.toolCallListStringLengthLimit)}"))
+        let bounded = Gemma4ArgumentGrammar.ebnf(forArguments: [
+            "type": "object", "required": ["code"],
+            "properties": ["code": ["type": "string", "maxLength": 5]],
+        ])
+        #expect(bounded.contains("gemma_str_char{0,5}"))
+    }
+
+    /// With `allowsText` the output may open with text or end before any call; without it, it
+    /// must open with the call.
+    @Test(arguments: [true, false])
+    func gemma4GrammarAllowsTextOnlyWhenAsked(allowsText: Bool) throws {
+        guard #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) else { return }
+        let text = try gemmaConstraint(allowsText: allowsText)
+        #expect(commits("I", text) == allowsText)
+        let empty = try gemmaConstraint(allowsText: allowsText)
+        #expect(((try? empty.commitToken(Int32(255))) != nil) == allowsText)
+    }
+
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    private func gemmaTool<T: Generable>(_ name: String, _ type: T.Type)
+        -> Transcript.ToolDefinition
+    {
+        Transcript.ToolDefinition(name: name, description: name, parameters: T.generationSchema)
+    }
+
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    private func gemmaConstraint(allowsText: Bool) throws -> GrammarConstraint {
+        let grammar = try SchemaConverter.encodeGemma4ToolCallingGrammar(
+            tools: [
+                gemmaTool("cite", CiteArgs.self), gemmaTool("add", AddArgs.self),
+                gemmaTool("search", SearchArgs.self), gemmaTool("book_trip", BookTripArgs.self),
+            ],
+            allowsText: allowsText)
+        return try GrammarConstraint(
+            tokenizer: try makeByteTokenizer(), structuralTag: grammar, fastForward: false)
+    }
+
+    /// Commits `text` byte by byte; false at the first byte the grammar refuses.
+    private func commits(_ text: String, _ constraint: GrammarConstraint) -> Bool {
+        for byte in text.utf8 {
+            if (try? constraint.commitToken(Int32(byte))) == nil { return false }
+        }
+        return true
     }
 
     private func canonicalJSON(_ object: Any) throws -> Data {

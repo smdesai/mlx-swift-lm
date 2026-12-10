@@ -186,6 +186,11 @@ cached only when used; text needs no processor files. Keep checkpoint files read
 until each component's first use. `supportedModalities` describes the checkpoint's
 allowed modalities, including components that have not loaded yet.
 
+Call `await embeddings.evict([.vision, .audio])` to release cached encoders while
+keeping the text model and supported modalities. `EmbedderModelContainer` exposes
+the same operation. Their next use reloads the encoders, so checkpoint files must
+remain readable and unchanged. Eviction does not clear the MLX allocator cache.
+
 Use `excludedComponents: [.vision, .audio]` to permanently exclude media, or use the
 existing `loadVision: false` / `loadAudio: false` options. Unsupported input fails
 before media decoding. Processor and component loading errors surface on first use.
@@ -193,10 +198,31 @@ To load all configured encoders immediately, pass `componentLoading: .immediate`
 The low-level `loadWeights` API accepts the same policies; factory users can set
 `ModelConfiguration.excludedComponents`. Conversion loads components immediately.
 
-The actor processes batch items sequentially to bound working memory. Images and
-video use the checkpoint's token budgets. Video defaults to 1 FPS and at most 32
+The actor embeds items with media one at a time. Text-only items run in padded
+batches of similar length, at most 1,024 tokens each; a longer item runs alone.
+Images turn upright by their EXIF orientation. Images and video use the
+checkpoint's token budgets. Video defaults to 1 FPS and at most 32
 frames, without its audio track; predecoded frames keep their order before the
 frame cap. Audio is mono at 16 kHz and keeps the first 30 seconds. Text truncation
 preserves complete media blocks; media that exceeds the shared 8,192-token budget
 throws `contextExceeded`. Float16 checkpoint tensors are promoted to float32
 before inference; bfloat16 and float32 checkpoints retain their precision.
+
+### Multimodal embeddings
+
+`EmbeddingGemma2Embedding` conforms to `MultimodalEmbedding`, the shared contract
+for models that place text and media in one space. Each model renders the shared
+`EmbeddingTask` as its own prompt. `MultimodalEmbeddingFactory` loads any supported
+checkpoint by its `model_type`, so apps need no model-specific code:
+
+```swift
+let embedding = try await MultimodalEmbeddingFactory.shared.loadContainer(
+    from: directory, using: #huggingFaceTokenizerLoader())
+if await embedding.supportedModalities.contains(.image) {
+    let vectors = try await embedding.embed(
+        [.init(text: "Aurora over Tromsø", images: [.url(photoURL)])], task: .document)
+}
+```
+
+Register custom architectures with
+`MultimodalEmbeddingTypeRegistry.shared.registerModelType(_:creator:)`.

@@ -29,6 +29,9 @@ let package = Package(
             name: "MLXRerankers",
             targets: ["MLXRerankers"]),
         .library(
+            name: "MLXDecisions",
+            targets: ["MLXDecisions"]),
+        .library(
             name: "MLXHuggingFace",
             targets: ["MLXHuggingFace"]),
         .library(
@@ -61,14 +64,26 @@ let package = Package(
             description:
                 "Enables the MLXLanguageModel adapter for Apple's FoundationModels framework. Disabling removes the MLXLanguageModel / MLXLanguageModel.Executor types."
         ),
+        .trait(
+            name: "JACCL",
+            description: "Enables the JACCL distributed backend for MLX."
+        ),
         .default(enabledTraits: ["FoundationModelsIntegration"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/ml-explore/mlx-swift", .upToNextMinor(from: "0.32.3")),
+        .package(url: "https://github.com/smdesai/mlx-swift", branch: "ambient-agent"),
         // 602.0.0 floor: swift.org publishes signed prebuilt swift-syntax artifacts only for
         // >= 602 tags on current toolchains; a 600.x/601.x resolution falls back to the full
         // source compile of swift-syntax.
         .package(url: "https://github.com/swiftlang/swift-syntax.git", "602.0.0" ..< "604.0.0"),
+        // MLXHuggingFace's ChatTemplateTools passes tool definitions to chat templates as Jinja
+        // values, in their written order. The range is swift-transformers' own (2.4.2 ..< 4.0.0)
+        // from the first version checked.
+        .package(url: "https://github.com/huggingface/swift-jinja.git", "2.5.1" ..< "4.0.0"),
+        // ChatTemplateTools builds OrderedDictionary values itself: a direct dependency, so that a
+        // dynamic MLXHuggingFace product (Xcode makes one when an app and its test bundle both link
+        // it) links OrderedCollections instead of relying on Jinja's re-export.
+        .package(url: "https://github.com/apple/swift-collections.git", from: "1.0.0"),
     ],
     targets: [
         .target(
@@ -95,7 +110,8 @@ let package = Package(
             path: "Libraries/MLXVLM",
             exclude: [
                 "README.md"
-            ]
+            ],
+            resources: [.copy("NOTICE_MLXVLM.md")]
         ),
         .target(
             name: "MLXLMCommon",
@@ -131,6 +147,17 @@ let package = Package(
             path: "Libraries/MLXRerankers"
         ),
         .target(
+            name: "MLXDecisions",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXVLM",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+            ],
+            path: "Libraries/MLXDecisions",
+            resources: [.copy("NOTICE_MLXDecisions.md")]
+        ),
+        .target(
             name: "BenchmarkHelpers",
             dependencies: [
                 "MLXLMCommon",
@@ -149,6 +176,7 @@ let package = Package(
                 "MLXVLM",
                 "MLXEmbedders",
                 "MLXRerankers",
+                "MLXDecisions",
                 .product(name: "MLX", package: "mlx-swift"),
             ],
             path: "Libraries/IntegrationTestHelpers",
@@ -161,6 +189,7 @@ let package = Package(
             dependencies: [
                 "MLXLMCommon",
                 .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
             ],
             path: "Libraries/MLXScriptedLM",
             exclude: ["README.md"]
@@ -177,6 +206,7 @@ let package = Package(
                 "MLXEmbedders",
                 "MLXRerankers",
                 "MLXScriptedLM",
+                "MLXDecisions",
             ],
             path: "Tests/MLXLMTests",
             exclude: [
@@ -197,12 +227,23 @@ let package = Package(
             dependencies: [
                 "MLXHuggingFaceMacros",
                 "MLXLMCommon",
+                .product(name: "Jinja", package: "swift-jinja"),
+                .product(name: "OrderedCollections", package: "swift-collections"),
                 .target(
                     name: "MLXFoundationModels",
                     condition: .when(traits: ["FoundationModelsIntegration"])
                 ),
             ],
             path: "Libraries/MLXHuggingFace"
+        ),
+        .testTarget(
+            name: "MLXHuggingFaceTests",
+            dependencies: [
+                "MLXHuggingFace",
+                .product(name: "Jinja", package: "swift-jinja"),
+                .product(name: "OrderedCollections", package: "swift-collections"),
+            ],
+            path: "Tests/MLXHuggingFaceTests"
         ),
         .testTarget(
             name: "MLXHuggingFaceMacrosTests",
@@ -269,7 +310,10 @@ let package = Package(
                 "MLXCXGrammar",
                 .product(name: "MLX", package: "mlx-swift"),
             ],
-            path: "Libraries/MLXGuidedGeneration"
+            path: "Libraries/MLXGuidedGeneration",
+            exclude: [
+                "README.md"
+            ]
         ),
         // Bridges Apple's FoundationModels framework to MLX-powered on-device
         // inference. Public surface is gated by @available(macOS 27 / iOS 27 /
@@ -289,7 +333,10 @@ let package = Package(
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
             ],
-            path: "Libraries/MLXFoundationModels"
+            path: "Libraries/MLXFoundationModels",
+            exclude: [
+                "README.md"
+            ]
         ),
         .testTarget(
             name: "MLXFoundationModelsTests",
@@ -324,6 +371,7 @@ let package = Package(
                 "MLXGuidedGeneration",
                 "MLXLMCommon",
                 .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
             ],
             path: "Tests/MLXGuidedGenerationTests"
         ),

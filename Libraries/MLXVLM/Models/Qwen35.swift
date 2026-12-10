@@ -246,12 +246,27 @@ public enum Qwen35Language {
     final class RotaryEmbedding {
         private let invFreq: MLXArray
         private let mropeIndices: MLXArray
+        let attentionScaling: Float
 
-        init(dim: Int, base: Float, mropeSection: [Int]) {
+        init(
+            dim: Int, base: Float, mropeSection: [Int],
+            ropeParameters: [String: StringOrNumber]? = nil, maxPositionEmbeddings: Int = 131_072
+        ) {
             let safeDim = max(1, dim)
             var freq = MLXArray(stride(from: 0, to: safeDim, by: 2)).asType(.float32)
             freq = freq / Float(safeDim)
-            self.invFreq = 1.0 / pow(MLXArray(base), freq)
+
+            let ropeType = ropeParameters?["type"] ?? ropeParameters?["rope_type"]
+            if let ropeParameters, case .string("yarn") = ropeType {
+                let yarn = Qwen35Language.yarnParameters(
+                    dim: safeDim, base: base, maxPositionEmbeddings: maxPositionEmbeddings,
+                    ropeParameters)
+                self.invFreq = MLXArray(yarn.invFreq)
+                self.attentionScaling = yarn.attentionFactor
+            } else {
+                self.invFreq = 1.0 / pow(MLXArray(base), freq)
+                self.attentionScaling = 1
+            }
 
             let sections = mropeSection.count >= 3 ? mropeSection : [11, 11, 10]
             var indices = [Int32](repeating: 0, count: freq.dim(0))
@@ -283,8 +298,69 @@ public enum Qwen35Language {
             freqs = applyInterleavedMRope(freqs)
 
             let emb = concatenated([freqs, freqs], axis: -1)
-            return (cos(emb).asType(x.dtype), sin(emb).asType(x.dtype))
+            var cosEmb = cos(emb)
+            var sinEmb = sin(emb)
+            // YaRN scales only the rotary slice of q and k, as in HF.
+            if attentionScaling != 1 {
+                cosEmb = cosEmb * attentionScaling
+                sinEmb = sinEmb * attentionScaling
+            }
+            return (cosEmb.asType(x.dtype), sinEmb.asType(x.dtype))
         }
+    }
+
+    /// HF `_compute_yarn_parameters`: blended inverse frequencies and the attention factor.
+    static func yarnParameters(
+        dim: Int, base: Float, maxPositionEmbeddings: Int,
+        _ ropeParameters: [String: StringOrNumber]
+    ) -> (invFreq: [Float], attentionFactor: Float) {
+        let base = Double(base)
+        let factor = Double(ropeParameters["factor"]?.asFloat() ?? 1)
+        let originalMax = Double(
+            ropeParameters["original_max_position_embeddings"]?.asFloat()
+                ?? Float(maxPositionEmbeddings))
+        let betaFast = Double(ropeParameters["beta_fast"]?.asFloat() ?? 32)
+        let betaSlow = Double(ropeParameters["beta_slow"]?.asFloat() ?? 1)
+
+        func mscale(_ scale: Double, _ mscale: Double = 1) -> Double {
+            scale <= 1 ? 1 : 0.1 * mscale * Foundation.log(scale) + 1
+        }
+
+        let attentionFactor: Double
+        if let value = ropeParameters["attention_factor"]?.asFloat() {
+            attentionFactor = Double(value)
+        } else if let m = ropeParameters["mscale"]?.asFloat(),
+            let mAll = ropeParameters["mscale_all_dim"]?.asFloat(), m != 0, mAll != 0
+        {
+            attentionFactor = mscale(factor, Double(m)) / mscale(factor, Double(mAll))
+        } else {
+            attentionFactor = mscale(factor)
+        }
+
+        func correctionDim(_ rotations: Double) -> Double {
+            Double(dim) * Foundation.log(originalMax / (rotations * 2 * .pi))
+                / (2 * Foundation.log(base))
+        }
+        var low = correctionDim(betaFast)
+        var high = correctionDim(betaSlow)
+        if case .bool(false) = ropeParameters["truncate"] {
+            // HF keeps the fractional correction range when truncate is false.
+        } else {
+            low = low.rounded(.down)
+            high = high.rounded(.up)
+        }
+        low = max(low, 0)
+        high = min(high, Double(dim - 1))
+        if low == high { high += 0.001 }
+
+        let invFreq = (0 ..< dim / 2).map { i -> Float in
+            let posFreq = Foundation.pow(base, Double(2 * i) / Double(dim))
+            let ramp = min(max((Double(i) - low) / (high - low), 0), 1)
+            let extrapolation = 1 - ramp
+            return Float(
+                (1 / (factor * posFreq)) * (1 - extrapolation) + (1 / posFreq) * extrapolation)
+        }
+        return (invFreq, Float(attentionFactor))
     }
 
     static func applyMultimodalRotaryPosEmb(
@@ -379,7 +455,9 @@ public enum Qwen35Language {
             let mrope = args.ropeParameters?["mrope_section"]?.asInts() ?? [11, 11, 10]
             let rotaryDim = Int(Float(headDim) * args.partialRotaryFactor)
             self.rotaryEmbedding = RotaryEmbedding(
-                dim: rotaryDim, base: args.ropeTheta, mropeSection: mrope)
+                dim: rotaryDim, base: args.ropeTheta, mropeSection: mrope,
+                ropeParameters: args.ropeParameters,
+                maxPositionEmbeddings: args.maxPositionEmbeddings)
             super.init()
         }
 
@@ -436,30 +514,24 @@ public enum Qwen35Language {
             var queries = initialQueries
             var keys = initialKeys
 
-            var kvSeqLen = keys.dim(-2)
             var positionIds = providedPositionIds
 
             if positionIds == nil {
                 let offset = cache?.offset ?? 0
-                kvSeqLen += offset + 1
                 var base = MLXArray(stride(from: offset, to: offset + L, by: 1)).asType(.int32)
                 base = tiled(base[.newAxis, 0...], repetitions: [B, 1])
                 positionIds = base[.newAxis, 0..., 0...]
                 positionIds = tiled(positionIds!, repetitions: [3, 1, 1])
-            } else if let cache {
-                kvSeqLen += cache.offset + 1
             }
 
             let (cosValues, sinValues) = rotaryEmbedding(x: values, positionIds: positionIds!)
             (queries, keys) = applyMultimodalRotaryPosEmb(
                 q: queries, k: keys, cos: cosValues, sin: sinValues)
 
-            let attentionMask: MLXFast.ScaledDotProductAttentionMaskMode
-            if let mask {
-                attentionMask = .array(mask[.ellipsis, 0 ..< kvSeqLen])
-            } else {
-                attentionMask = .none
-            }
+            // The mask is sized for the keys the cache presents; slicing it to
+            // an offset-derived length would misalign it after eviction.
+            let attentionMask: MLXFast.ScaledDotProductAttentionMaskMode =
+                mask.map { .array($0) } ?? .none
 
             return attentionWithCacheUpdate(
                 queries: queries,
@@ -493,7 +565,7 @@ public enum Qwen35Language {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            downProj(silu(gateProj(x)) * upProj(x))
+            downProj(swiGLU(gateProj(x), upProj(x)))
         }
     }
 
@@ -687,7 +759,7 @@ public enum Qwen35Language {
                 cache?[0] ?? zeroStates(batch: inputs.dim(0), dtype: inputs.dtype).conv
             let result = forward(
                 inputs, convState: convState, recState: cache?[1], mask: mask,
-                checkpointAfter: checkpointAfter)
+                lengths: cache?.currentLengths, checkpointAfter: checkpointAfter)
             if let cache {
                 if convKernelSize > 1 {
                     cache[0] = result.convState
@@ -714,11 +786,13 @@ public enum Qwen35Language {
         }
 
         /// The GDN body with cache state passed explicitly for compiled decode.
+        /// `lengths` keeps each right-padded row's conv state at its last real token.
         func forward(
             _ x: MLXArray,
             convState: MLXArray,
             recState: MLXArray?,
             mask: MLXArray?,
+            lengths: MLXArray? = nil,
             checkpointAfter: Int? = nil
         ) -> (
             output: MLXArray,
@@ -736,7 +810,13 @@ public enum Qwen35Language {
 
             let convInput = concatenated([convState, mixedQKV], axis: 1)
             let newConvState: MLXArray
-            if convKernelSize > 1 {
+            if convKernelSize > 1, let lengths {
+                let ends = clip(lengths, min: 0, max: S)
+                let positions =
+                    (ends[0..., .newAxis] + MLXArray(0 ..< (convKernelSize - 1)))[
+                        .ellipsis, .newAxis]
+                newConvState = takeAlong(convInput, positions, axis: 1)
+            } else if convKernelSize > 1 {
                 newConvState = contiguous(
                     convInput[0..., (-(convKernelSize - 1))..., 0...])
             } else {
@@ -1407,9 +1487,11 @@ public enum Qwen35Language {
             let cacheAnchorIndex = model.faIdx ?? model.ssmIdx
             var cacheOffset = 0
             var hasCacheAnchor = false
+            var anchorCache: KVCache?
             if let cache, let cacheAnchorIndex, cache.indices.contains(cacheAnchorIndex),
                 let cacheAnchor = cache[cacheAnchorIndex]
             {
+                anchorCache = cacheAnchor
                 cacheOffset = cacheAnchor.offset
                 hasCacheAnchor = true
             }
@@ -1445,28 +1527,9 @@ public enum Qwen35Language {
                         state[ropeDeltasKey] = deltas
                     }
                 } else {
-                    let batchSize = inputs.dim(0)
-                    let seqLength = inputs.dim(1)
-
-                    var delta = MLXArray(cacheOffset).asType(.int32)
-                    if let ropeDeltas {
-                        delta = delta + ropeDeltas.asType(.int32)
-                    }
-
-                    var base = MLXArray(0 ..< seqLength).asType(.int32)
-                    base = broadcast(base[.newAxis, 0...], to: [batchSize, seqLength])
-
-                    if delta.ndim == 0 {
-                        delta = broadcast(delta, to: [batchSize])
-                    } else if delta.dim(0) < batchSize {
-                        delta = repeated(delta, count: batchSize, axis: 0)
-                    } else if delta.dim(0) > batchSize {
-                        delta = delta[0 ..< batchSize]
-                    }
-
-                    base = base + delta[0..., .newAxis]
-                    positionIds = broadcast(
-                        base[.newAxis, 0..., 0...], to: [3, batchSize, seqLength])
+                    positionIds = QwenVL.decodePositionIds(
+                        cache: anchorCache, ropeDeltas: ropeDeltas ?? MLXArray(Int32(0)),
+                        batch: inputs.dim(0), length: inputs.dim(1))
                 }
             }
 
@@ -1513,7 +1576,7 @@ public enum Qwen35Language {
                 if layer.isLinear {
                     return MambaCache()
                 }
-                return try makeAttentionKVCache(parameters: parameters)
+                return try makeAttentionKVCache(parameters: parameters, start: .deferred)
             }
         }
 
@@ -1569,7 +1632,11 @@ private final class Qwen35Vision: Module {
     }
 }
 
-public class Qwen35: Module, VLMModel {
+public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+    public var inputOnlyEmbeddings: [Embedding] {
+        languageModel.lmHead == nil ? [] : [languageModel.model.embedTokens]
+    }
+
     @ModuleInfo(key: "vision_tower") private var visionModel: Qwen3VLVision.VisionModel?
     @ModuleInfo(key: "language_model") var languageModel: Qwen35Language.LanguageModel
 
@@ -1695,7 +1762,8 @@ public class Qwen35: Module, VLMModel {
             let vision = try vision()
             let typedPixels = concatenated(pixelParts).asType(vision.patchEmbed.proj.weight.dtype)
             pixelValues = typedPixels
-            let inputIds = input.text.tokens
+            let tokens = input.text.tokens
+            let inputIds = tokens.ndim == 1 ? tokens[.newAxis, 0...] : tokens
             let textEmbeds = languageModel.model.embedTokens(inputIds)
             let (visionHidden, _) = vision(typedPixels, gridTHW: frames)
             let visionFeatures = visionHidden.asType(textEmbeds.dtype)
@@ -1742,7 +1810,7 @@ public class Qwen35: Module, VLMModel {
         {
             return try prepareContinuation(
                 input, inputIds: inputIds2D, cache: cache, cacheOffset: cacheOffset,
-                positionOffset: positionOffset, prefill: prefill)
+                positionOffset: positionOffset, state: state, prefill: prefill)
         }
 
         let (pixelValues, imageFrames, videoFrames, inputEmbeddings) =
@@ -1779,6 +1847,18 @@ public class Qwen35: Module, VLMModel {
         return cache[index].offset
     }
 
+    /// Per-row positions for text-only batches (see ``QwenVL/textBatchPositionIds(_:cache:)``).
+    private func textBatchPositionIds(
+        _ tokens: MLXArray, cache: [any KVCache]?, state: LMOutput.State?
+    ) -> MLXArray? {
+        guard state?[ropeDeltasKey] == nil, let cache, let faIdx = languageModel.model.faIdx,
+            cache.indices.contains(faIdx)
+        else {
+            return nil
+        }
+        return QwenVL.textBatchPositionIds(tokens, cache: cache[faIdx])
+    }
+
     /// Warm, windowed continuation through an image-bearing remainder — the
     /// windowed forward that `prepare` also delegates to for long prompts.
     ///
@@ -1796,13 +1876,17 @@ public class Qwen35: Module, VLMModel {
     /// image-free prefix). The returned state carries the rope delta the
     /// post-image text tail resumes with (`getRopeIndex` delta − `P`), so a
     /// caller threading state end-to-end continues that tail with the ordinary
-    /// flat-continuation branch. Decode stays caller-owned.
+    /// flat-continuation branch. When the caller requests MTP state, each
+    /// chunk's target hidden rows are retained and joined while the final
+    /// chunk supplies the cache metadata, so a warm drafter can resume over
+    /// the complete remainder. Decode stays caller-owned.
     private func prepareContinuation(
         _ input: LMInput,
         inputIds: MLXArray,
         cache: [any KVCache],
         cacheOffset: Int,
         positionOffset: Int,
+        state: LMOutput.State?,
         prefill: PrefillParameters
     ) throws -> PrepareResult {
         let remainderLength = inputIds.dim(-1)
@@ -1837,14 +1921,16 @@ public class Qwen35: Module, VLMModel {
         // un-evaluated graph while letting the GPU run window i as the CPU
         // builds window i+1 (same shape as the sibling chunked prefills).
         let typedCache = castCache(cache)
+        let emitDrafterState = state?[mtpEmitFlagKey] ?? false
+        var emittedHiddenStates: [MLXArray] = []
 
         /// One forward over `range`, slicing positions and embeddings in lockstep.
         func forward(_ range: Range<Int>) -> LMOutput {
-            languageModel(
+            let output = languageModel(
                 inputIds[0..., range],
                 inputsEmbeds: inputEmbeddings.map { $0[0..., range, 0...] },
                 cache: typedCache,
-                state: nil,
+                state: state,
                 mask: nil,
                 positionIds: positionIds[0..., 0..., range],
                 // Never the pixels: a non-nil value here clears the carried
@@ -1853,6 +1939,10 @@ public class Qwen35: Module, VLMModel {
                 imageGridTHW: nil,
                 videoGridTHW: nil
             )
+            if emitDrafterState, let hidden = output.state?[mtpLastHiddenStatesKey] {
+                emittedHiddenStates.append(hidden)
+            }
+            return output
         }
 
         let processed = try prefill.forEachChunk(total: remainderLength) { range in
@@ -1865,7 +1955,7 @@ public class Qwen35: Module, VLMModel {
             eval(typedCache)
         }
 
-        let lastLogits = forward(processed ..< remainderLength).logits
+        let lastOutput = forward(processed ..< remainderLength)
         prefill.progress?(remainderLength, remainderLength)
 
         // Seed the post-image text tail's anchor. The vendor's flat-continuation
@@ -1873,18 +1963,28 @@ public class Qwen35: Module, VLMModel {
         // after this remainder `tailCacheOffset = P + remainderLength`, so the
         // delta the tail needs is the offset-frame `getRopeIndex` delta minus
         // `P` (which `getRopeIndex` implicitly counted into `remainderLength`).
-        return .logits(
-            LMOutput(
-                logits: lastLogits,
-                state: QwenVL.continuationResumeState(
-                    ropeDeltas: ropeDeltas, cacheOffset: cacheOffset, key: ropeDeltasKey)))
+        let resumeDelta = ropeDeltas - MLXArray(Int32(cacheOffset))
+        var resumeState = lastOutput.state ?? state ?? LMOutput.State()
+        resumeState[precomputedPositionIdsKey] = nil
+        resumeState[ropeDeltasKey] = resumeDelta
+        if emitDrafterState, !emittedHiddenStates.isEmpty {
+            resumeState[mtpLastHiddenStatesKey] =
+                emittedHiddenStates.count == 1
+                ? emittedHiddenStates[0]
+                : concatenated(emittedHiddenStates, axis: 1)
+            resumeState[mtpPositionDeltasKey] = resumeDelta
+        }
+
+        return .logits(LMOutput(logits: lastOutput.logits, state: resumeState))
     }
 
     public func callAsFunction(
         _ input: LMInput.Text, cache: [any KVCache]?, state: LMOutput.State?
     ) -> LMOutput {
+        let batchPositionIds = textBatchPositionIds(input.tokens, cache: cache, state: state)
         precondition(
-            anchorCacheOffset(cache ?? []) == 0 || state?[ropeDeltasKey] != nil,
+            anchorCacheOffset(cache ?? []) == 0 || state?[ropeDeltasKey] != nil
+                || batchPositionIds != nil,
             "Qwen35 cannot continue a warm prompt cache without \(ropeDeltasKey.id)")
         let typedCache = castCacheOptional(cache)
         let result = languageModel(
@@ -1893,12 +1993,16 @@ public class Qwen35: Module, VLMModel {
             cache: typedCache,
             state: state,
             mask: nil,
-            positionIds: nil,
+            positionIds: batchPositionIds,
             pixelValues: nil,
             imageGridTHW: nil,
             videoGridTHW: nil
         )
         return result
+    }
+
+    public var excludedCheckpointNamespaces: [String] {
+        Qwen35CheckpointPolicy.excludedTargetNamespaces
     }
 
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
@@ -1975,14 +2079,7 @@ public class Qwen35: Module, VLMModel {
 
 extension Qwen35: ModelComponentsProviding {
     public var modelComponents: [ModelComponent: [CheckpointComponent]] {
-        [
-            .vision: [
-                CheckpointComponent(
-                    name: "vision_tower",
-                    namespaces: ["vision_tower", "model.visual", "visual"],
-                    destination: "vision_tower")
-            ]
-        ]
+        Qwen35CheckpointPolicy.components
     }
 
     public var onDemandComponents: [AnyOnDemandComponent] { [onDemandVision] }
@@ -1990,6 +2087,22 @@ extension Qwen35: ModelComponentsProviding {
 
 extension Qwen35: SpeculativeCacheRewindModel {
     public var maximumNativeTargetCacheRewind: Int { 1 }
+}
+
+extension Qwen35: PreparedInputSplitting {
+
+    /// The vision tower is the Qwen3-VL one, which keeps each image to itself, so the
+    /// split is the Qwen VL one over the placeholders the feature merge replaces.
+    public func splitPreparedInput(_ input: LMInput, droppingFirst prefixTokenCount: Int)
+        -> LMInput?
+    {
+        QwenVL.splitPreparedInput(
+            input,
+            droppingFirst: prefixTokenCount,
+            imageTokenId: config.imageTokenIndex,
+            videoTokenId: config.videoTokenIndex,
+            mergeSize: config.visionConfiguration.spatialMergeSize)
+    }
 }
 
 extension Array where Element == THW {
@@ -2013,5 +2126,5 @@ extension Qwen35 {
 // `Qwen35MoE` subclasses `Qwen35` and inherits both declarations.
 extension Qwen35 {
     public var toolCallFormat: ToolCallFormat? { .qwen35 }
-    public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.tagged }
+    public var reasoningConfig: ReasoningConfig? { QwenReasoningProtocol.qwen35 }
 }

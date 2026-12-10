@@ -48,12 +48,12 @@ import MLXGuidedGeneration
 ///         }
 ///         return cache.repoDirectory(repo: repo, kind: .model)
 ///     },
-///     load: { configuration, progressHandler in
+///     load: { configuration, progress in
 ///         try await loadModelContainer(
 ///             from: #hubDownloader(),
 ///             using: #huggingFaceTokenizerLoader(),
 ///             configuration: configuration,
-///             progressHandler: progressHandler)
+///             progress: progress)
 ///     })
 /// let session = LanguageModelSession(model: model, tools: [], instructions: nil)
 /// let response = try await session.respond(to: "Hello!")
@@ -90,13 +90,24 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     /// This closure must honor cancellation while it is suspended. ``evict()``
     /// and ``evictAll()`` cancel the load task tied to this closure. A closure
     /// that ignores cancellation keeps running and keeps its caller waiting.
+    @available(
+        *, deprecated, message: "Use ProgressContainerLoader with the progress-aware initializer"
+    )
     public typealias ContainerLoader =
         @Sendable (
             _ configuration: ModelConfiguration,
             _ progressHandler: @Sendable @escaping (Progress) -> Void
         ) async throws -> ModelContainer
 
-    private let load: ContainerLoader
+    /// A container loader that receives phase-specific download and weight progress.
+    public typealias ProgressContainerLoader =
+        @Sendable (
+            _ configuration: ModelConfiguration,
+            _ progress: LoadProgressHandlers
+        ) async throws -> ModelContainer
+
+    private let load: ProgressContainerLoader
+    private let progress: LoadProgressHandlers
 
     /// Stable identity for the model cache, executor configuration, tokenizer
     /// caches, availability, and progress reporting. Derived from the
@@ -134,6 +145,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     private func makeContainerLoader() -> @Sendable () async throws -> ModelContainer {
         let configuration = self.configuration
         let load = self.load
+        let configuredProgress = self.progress
         return {
             // Configure the buffer pool once per process rather than on every
             // load, so a consumer's own `Memory.cacheLimit` survives our loads.
@@ -145,10 +157,14 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             let loadID = UUID()
             MLXDownloadProgress.reportStarted(modelID: configuration.name, loadID: loadID)
             defer { MLXDownloadProgress.reportEnded(modelID: configuration.name, loadID: loadID) }
-            return try await load(configuration) { progress in
-                MLXDownloadProgress.report(
-                    progress: progress, modelID: configuration.name, loadID: loadID)
-            }
+            let progress = LoadProgressHandlers(
+                download: { progress in
+                    MLXDownloadProgress.report(
+                        progress: progress, modelID: configuration.name, loadID: loadID)
+                    configuredProgress.download?(progress)
+                },
+                weights: configuredProgress.weights)
+            return try await load(configuration, progress)
         }
     }
 
@@ -169,7 +185,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         await cache.makeTokenizerBias(modelID: modelID, tokenizer: tokenizer)
     }
 
-    /// Gets a constraint by cloning a cached compiled template (or compiling one first).
+    /// Gets a fresh constraint on a cached compiled grammar, compiling it the first time.
     static func makeConstraint(
         modelID: String,
         kind: ConstraintKind,
@@ -193,6 +209,23 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     /// `warmUp()` pre-created the tokenizer.
     static func hasCachedGrammarTokenizer(modelID: String) async -> Bool {
         await cache.hasCachedGrammarTokenizer(modelID: modelID)
+    }
+
+    /// How many compiled grammar templates the shared cache holds for the model.
+    /// Internal test seam (not public API).
+    static func cachedConstraintTemplateCount(modelID: String) async -> Int {
+        await cache.constraintTemplateCount(modelID: modelID)
+    }
+
+    /// The model's prompt-cache store, shared by its requests and dropped when it's evicted;
+    /// `capacity` sizes it when it's made (nil: the store's default).
+    static func promptCache(modelID: String, capacity: Int? = nil) async -> PromptCacheStore {
+        await cache.promptCache(modelID: modelID, capacity: capacity)
+    }
+
+    /// Whether the shared cache holds a prompt-cache store for the model. Internal test seam.
+    static func hasPromptCache(modelID: String) async -> Bool {
+        await cache.hasPromptCache(modelID: modelID)
     }
 
     /// Evicts every cached model, tokenizer, constraint template, and per-model
@@ -251,10 +284,11 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     /// `.allowed` tool routing, guided `.required` developer tool calls,
     /// and reasoning (chain-of-thought) routing.
     ///
-    /// Capabilities are declared explicitly by the caller at ``init(configuration:capabilities:configurationResolver:weightsLocation:load:)``
+    /// Capabilities are declared explicitly by the caller at
+    /// ``init(configuration:capabilities:configurationResolver:prefillStepSize:weightsLocation:progress:load:)``
     /// and stored verbatim. The caller includes
     /// `.guidedGeneration`/`.toolCalling`/`.reasoning` as appropriate; the
-    /// adapter does not consult ``ReasoningHeuristics`` (which remains a
+    /// adapter does not consult `ReasoningHeuristics` (which remains a
     /// standalone helper a caller may use to compute their own capability set).
     ///
     /// Declaring `.reasoning` matters for request routing: the framework only
@@ -264,10 +298,72 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     /// capability was declared.
     public let capabilities: LanguageModelCapabilities
 
-    /// The configuration resolver that patches a per-call ``ModelConfiguration``
+    /// The configuration resolver that patches a per-call `ModelConfiguration`
     /// for this instance. Defaults to ``DefaultConfigurationResolver`` when
     /// omitted.
     public let configurationResolver: any ModelConfigurationResolver
+
+    /// Prompt prefill step size; `nil` uses the default step size.
+    public let prefillStepSize: Int?
+
+    /// The syntax a `.required` tool call is constrained to.
+    public enum RequiredToolCallGrammar: Sendable, Equatable {
+        /// `<tool_call>` around `{"name": …, "arguments": …}`, or that JSON bare, whatever the
+        /// model's own call format.
+        case jsonEnvelope
+        /// The model's own call format where it writes XML function calls
+        /// (`ToolCallFormat.xmlFunction` and `.qwen35`: LFM3, LFM3-Omni, Qwen3 Coder) or Gemma 4's
+        /// calls (`.gemma4`), with a text reply allowed once a tool result has come back (see
+        /// `SchemaConverter.encodeXMLFunctionToolCallingGrammar`,
+        /// `SchemaConverter.encodeGemma4ToolCallingGrammar`); the JSON envelope for any other
+        /// format.
+        case modelFormat
+    }
+
+    /// The syntax a `.required` tool call is constrained to. Which one suits a model is
+    /// measured, not derived: on the same agent evals, LFM3-Omni 2B answered more questions
+    /// right in its own format, and LFM3 1.7B in the JSON envelope.
+    public let requiredToolCallGrammar: RequiredToolCallGrammar
+
+    /// Whether a request continues from a snapshot of an earlier prompt it extends, reading only
+    /// the new tokens, rather than reading its whole prompt. Covers the guided paths (required
+    /// tool calls and typed answers) for prompts of tokens alone; see `PromptCacheStore`.
+    public let reusesPromptCache: Bool
+
+    /// Serving requests that overlap as one batch.
+    ///
+    /// Requests that arrive while others for the same loaded model are waiting or generating run
+    /// together: each joins one running batch as its own row, and leaves when it finishes. Each
+    /// keeps its own sampling, grammar, budget, streamed text and errors. A request that finds
+    /// the model idle and nothing else arriving within `companionWait` runs alone, as without
+    /// batching, prompt reuse included. Covered as rows: unconstrained text, typed answers, and
+    /// required tool calls, for prompts of tokens alone; anything else (allowed tool calls,
+    /// reasoning, media) runs alone between the batch's steps. Only a model that positions each
+    /// row by its own offset (`BatchPositionedModel`) is batched; any other runs every request
+    /// alone.
+    public struct Batching: Sendable, Equatable {
+        /// Most requests generating at once; others wait for a row to finish.
+        public var maxRows: Int
+        /// How long a request that finds the model idle waits for others to join it.
+        public var companionWait: Duration
+        /// Whether rows that join together have their prompts read as one padded batch, where the
+        /// model and caches allow (`BatchGenerator.PromptReading.togetherWhereSafe`); false reads
+        /// each prompt alone before its row joins.
+        public var readsPromptsTogether: Bool
+
+        public init(
+            maxRows: Int = 4, companionWait: Duration = .milliseconds(20),
+            readsPromptsTogether: Bool = true
+        ) {
+            precondition(maxRows > 0, "a batch has at least one row")
+            self.maxRows = maxRows
+            self.companionWait = companionWait
+            self.readsPromptsTogether = readsPromptsTogether
+        }
+    }
+
+    /// How overlapping requests are batched; nil (the default) runs them one at a time.
+    public let batching: Batching?
 
     /// Configuration the framework uses to create and cache executors.
     public var executorConfiguration: Executor.Configuration {
@@ -285,8 +381,9 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     ///   - capabilities: The capabilities this model supports
     ///     (`.guidedGeneration`, `.toolCalling`, `.reasoning`, `.vision`).
     ///     Stored verbatim; the adapter never infers or expands the set.
-    ///   - configurationResolver: Patches a per-call ``ModelConfiguration``
+    ///   - configurationResolver: Patches a per-call `ModelConfiguration`
     ///     (reasoning config, extra stop tokens) for this instance.
+    ///   - prefillStepSize: Prompt prefill step size. `nil` uses the default step size.
     ///   - weightsLocation: Resolves a model identifier to its on-disk weights
     ///     directory, for the availability checks.
     ///   - load: Loads the model container for a configuration.
@@ -298,19 +395,70 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
     ///     URL(fileURLWithPath: "/Volumes/SharedCache/models/\(id)")
     /// }
     /// ```
+    @_disfavoredOverload
+    @available(*, deprecated, message: "Use init(..., progress:load:)")
     public init(
         configuration: ModelConfiguration,
         capabilities: [LanguageModelCapabilities.Capability] = [.guidedGeneration],
         configurationResolver: any ModelConfigurationResolver =
             DefaultConfigurationResolver(),
+        prefillStepSize: Int? = nil,
         weightsLocation: @Sendable @escaping (String) -> URL,
         load: @escaping ContainerLoader
     ) {
         self.configuration = configuration
         self.capabilities = LanguageModelCapabilities(capabilities)
         self.configurationResolver = configurationResolver
+        self.prefillStepSize = prefillStepSize
+        self.requiredToolCallGrammar = .jsonEnvelope
+        self.reusesPromptCache = true
+        self.batching = nil
+        self.weightsLocation = weightsLocation
+        self.load = { configuration, progress in
+            try await load(configuration, progress.download ?? { _ in })
+        }
+        self.progress = .init()
+    }
+
+    /// Creates an `MLXLanguageModel` whose loader receives phase-specific model
+    /// loading progress.
+    ///
+    /// Use this initializer when the loader forwards `LoadProgressHandlers` to
+    /// `loadModelContainer`. The deprecated `load:` initializer remains available
+    /// for source compatibility with download-only loaders.
+    ///
+    /// `requiredToolCallGrammar` is the syntax a `.required` tool call is
+    /// constrained to (``RequiredToolCallGrammar``); the default, the JSON
+    /// envelope, is the syntax every model got before the option existed.
+    ///
+    /// `reusesPromptCache` lets a request continue from a snapshot of an earlier
+    /// prompt it extends (an agent's next turn, after a tool's result), reading
+    /// only what's new; on by default. Turn it off to read every prompt in full.
+    ///
+    /// `batching` serves requests that overlap as one batch (``Batching``); off by default.
+    public init(
+        configuration: ModelConfiguration,
+        capabilities: [LanguageModelCapabilities.Capability] = [.guidedGeneration],
+        configurationResolver: any ModelConfigurationResolver =
+            DefaultConfigurationResolver(),
+        prefillStepSize: Int? = nil,
+        requiredToolCallGrammar: RequiredToolCallGrammar = .jsonEnvelope,
+        reusesPromptCache: Bool = true,
+        batching: Batching? = nil,
+        weightsLocation: @Sendable @escaping (String) -> URL,
+        progress: LoadProgressHandlers = .init(),
+        load: @escaping ProgressContainerLoader
+    ) {
+        self.configuration = configuration
+        self.capabilities = LanguageModelCapabilities(capabilities)
+        self.configurationResolver = configurationResolver
+        self.prefillStepSize = prefillStepSize
+        self.requiredToolCallGrammar = requiredToolCallGrammar
+        self.reusesPromptCache = reusesPromptCache
+        self.batching = batching
         self.weightsLocation = weightsLocation
         self.load = load
+        self.progress = progress
     }
 
     /// Downloads the model and loads its weights into memory.
@@ -396,7 +544,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             defer { Stream.gpu.synchronize() }
             let input = try await context.processor.prepare(
                 input: UserInput(chat: [.user("warmup")]))
-            let params = GenerateParameters(maxTokens: 1)
+            let params = GenerateParameters(
+                maxTokens: 1, prefill: .init(stepSize: prefillStepSize))
             for await _ in try MLXLMCommon.generate(
                 input: input, parameters: params, context: context
             ) {
@@ -546,7 +695,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         static func makeParameters(
             maxTokens: Int,
             requestedTemperature: Double?,
-            samplingConfiguration: MLXSamplingConfiguration?
+            samplingConfiguration: MLXSamplingConfiguration?,
+            prefillStepSize: Int?
         ) -> GenerateParameters {
             var parameters = GenerateParameters(maxTokens: maxTokens)
             resolveSamplingParameters(
@@ -554,6 +704,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                 clampedTemperature: clampedTemperature(requestedTemperature)
             ).apply(to: &parameters)
             parameters.seed = samplingConfiguration?.seed
+            parameters.prefill.stepSize = prefillStepSize
             return parameters
         }
 
@@ -660,12 +811,11 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             if collected.isEmpty {
                 collected = [Chat.Message.user("")]
             }
-            let messages = collected
 
             // The SDK's vision check does not cover `.attachment` segments, so the adapter
             // must enforce `.vision` for image attachments itself.
             if !model.capabilities.contains(.vision),
-                messages.contains(where: { !$0.images.isEmpty })
+                collected.contains(where: { !$0.images.isEmpty })
             {
                 throw LanguageModelError.unsupportedCapability(
                     LanguageModelError.UnsupportedCapability(
@@ -691,6 +841,14 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                 schemaJSON = nil
             }
 
+            // Guided generation adds the schema, including its @Guide descriptions,
+            // to the system prompt, so the model sees more than the grammar.
+            // `includeSchemaInPrompt` refers to the system prompt. Tool-aware
+            // prompts are unchanged.
+            let promptMessages = TranscriptConverter.promptMessages(
+                collected, schemaJSON: schemaJSON,
+                includeSchemaInPrompt: request.contextOptions.includeSchemaInPrompt)
+
             let modelID = self.modelID
             let requestedMaxTokens = request.generationOptions.maximumResponseTokens
             // Translate the SDK sampling mode once, here where generationOptions
@@ -711,6 +869,13 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             // reasoning config we route on.
             let declaresReasoning = model.capabilities.contains(.reasoning)
             let configurationResolver = model.configurationResolver
+            let prefillStepSize = model.prefillStepSize
+            let requiredToolCallGrammar = model.requiredToolCallGrammar
+            let reusesPromptCache = model.reusesPromptCache
+            let batching = model.batching
+            // Batched conversations take turns in the store: keep each row's latest two prompts,
+            // or the default 4, so one isn't dropped before its conversation's next turn.
+            let promptCacheCapacity = batching.map { Swift.max(4, 2 * $0.maxRows) }
             let labeledAttachments = TranscriptConverter.labeledAttachments(in: request.transcript)
 
             do {
@@ -719,16 +884,21 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                     ["modelID": modelID, "requestID": request.id.uuidString],
                     entryID: entryID, into: channel)
 
-                // Generate tokens inside actor isolation. `messages` carries
+                // Generate tokens inside actor isolation. `promptMessages` carries
                 // non-Sendable `Chat.Message` instances (UserInput.Image and
-                // .Video are not Sendable), so route the array through
+                // .Video are not Sendable), so route it through
                 // perform(nonSendable:_:) which boxes it across the actor hop.
-                try await container.perform(nonSendable: messages) { context, messages in
+                // With batching, `turn` may run the generation as a row of a batch.
+                try await Self.perform(
+                    on: container, batching: batching, prefillStepSize: prefillStepSize,
+                    nonSendable: promptMessages
+                ) {
+                    context, promptMessages, turn in
                     try AttachmentLabelValidator.default.validate(
                         labeledAttachments, with: context.tokenizer)
 
-                    // Render the prompt through the model's UserInputProcessor.
-                    let userInput = UserInput(chat: messages)
+                    // Render the guided-generation prompt through the model's UserInputProcessor.
+                    let userInput = UserInput(chat: promptMessages.withSchema)
                     let input = try await context.processor.prepare(input: userInput)
 
                     // Resolve the per-instance configuration. Held strictly as
@@ -806,7 +976,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                         let suppressionConfig = resolved.reasoningConfig
                     {
                         suppressedInput = try await Self.preparedInput(
-                            messages: messages, config: suppressionConfig,
+                            messages: promptMessages.withoutSchema, config: suppressionConfig,
                             thinkingEnabled: false, processor: context.processor,
                             cannotDisableMessage:
                                 "This model always reasons; .reasoning must be declared at MLXLanguageModel init to receive its output."
@@ -823,7 +993,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                         let thinkingEnabled = Self.thinkingEnabled(
                             for: request.contextOptions.reasoningLevel)
                         let reasoningInput = try await Self.preparedInput(
-                            messages: messages, config: reasoningConfig,
+                            messages: promptMessages.withoutSchema, config: reasoningConfig,
                             thinkingEnabled: thinkingEnabled, processor: context.processor,
                             cannotDisableMessage:
                                 "This model always reasons; reasoning cannot be disabled via reasoningLevel."
@@ -860,23 +1030,38 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                         // models are tool-blind (template ignores `tools:`), so
                         // they fall through to the single-phase path unchanged;
                         // thinking-disabled requests stay single-phase too.
+                        //
+                        // An unspecified level resolves through the template's own
+                        // `defaultOn`, exactly as the prompt does below. If the two
+                        // disagree the phase asks for reasoning the prompt suppressed,
+                        // burning `maxTokens` without producing a tool call.
                         let thinkThenCallConfig: ReasoningConfig? = {
                             guard declaresReasoning,
                                 let cfg = resolved.reasoningConfig,
-                                case .templateFlag = cfg.promptStrategy,
+                                case .templateFlag(_, let defaultOn) = cfg.promptStrategy,
                                 Self.thinkingEnabled(
-                                    for: request.contextOptions.reasoningLevel) != false
+                                    for: request.contextOptions.reasoningLevel,
+                                    defaultOn: defaultOn)
                             else { return nil }
                             return cfg
                         }()
+                        // Routing keys on the declaration alone, never on the level: a
+                        // model can open its channel even when the template was told
+                        // not to think, as Gemma 4 does on the post-tool turns this
+                        // path serves. Deriving this from `thinkThenCallConfig` would
+                        // leave those markers in the answer.
+                        let routedReasoningConfig: ReasoningConfig? =
+                            declaresReasoning ? resolved.reasoningConfig : nil
                         // Thread `enable_thinking` through the tool-aware template
                         // so the prompt's thinking state matches how we drive
                         // generation. For a toggleable model (`.templateFlag`, e.g.
                         // Qwen3 whose `enable_thinking` defaults ON) the effective
                         // value is:
-                        //   - reasoning declared: honor the requested level
-                        //     (default ON), and the think-then-call phase below
-                        //     lets the model reason before the grammar constrains it;
+                        //   - reasoning declared: honor the requested level, falling
+                        //     back to the template's own `defaultOn` when the caller
+                        //     gave none (ON for Qwen3, OFF for Gemma 4), and the
+                        //     think-then-call phase below lets the model reason
+                        //     before the grammar constrains it;
                         //   - reasoning NOT declared: force thinking OFF, mirroring
                         //     the unconstrained path's suppression (see
                         //     `suppressedInput` above).
@@ -896,8 +1081,9 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                         {
                             let enabled =
                                 declaresReasoning
-                                ? (Self.thinkingEnabled(
-                                    for: request.contextOptions.reasoningLevel) ?? defaultOn)
+                                ? Self.thinkingEnabled(
+                                    for: request.contextOptions.reasoningLevel,
+                                    defaultOn: defaultOn)
                                 : false
                             toolAwareContext = [key: enabled]
                         } else {
@@ -915,10 +1101,10 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                 from: enabledToolDefinitions)
                             let toolAwareInput = try await context.processor.prepare(
                                 input: UserInput(
-                                    chat: messages,
+                                    chat: promptMessages.withoutSchema,
                                     tools: toolSpecs,
                                     additionalContext: toolAwareContext))
-                            let reasoning = thinkThenCallConfig.map {
+                            let reasoning = routedReasoningConfig.map {
                                 (
                                     config: $0,
                                     primedInside: Self.reasoningPrimedInside(
@@ -934,6 +1120,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                 requestedMaxTokens: requestedMaxTokens,
                                 requestedTemperature: request.generationOptions.temperature,
                                 samplingConfiguration: requestedSamplingConfiguration,
+                                prefillStepSize: prefillStepSize,
                                 reasoningEntryID: reasoningEntryID,
                                 context: context,
                                 channel: channel)
@@ -960,6 +1147,9 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                     input: input,
                                     modelID: modelID,
                                     requestedMaxTokens: requestedMaxTokens,
+                                    prefillStepSize: prefillStepSize,
+                                    reusesPromptCache: reusesPromptCache,
+                                    promptCacheCapacity: promptCacheCapacity,
                                     entryID: entryID,
                                     context: context,
                                     channel: channel)
@@ -987,14 +1177,35 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                             from: requiredToolDefinitions)
                         let toolAwareInput = try await context.processor.prepare(
                             input: UserInput(
-                                chat: messages,
+                                chat: promptMessages.withoutSchema,
                                 tools: toolSpecs,
                                 additionalContext: toolAwareContext))
 
-                        let toolCallingGrammar =
-                            try SchemaConverter.encodeToolCallingGrammar(
-                                tools: requiredToolDefinitions
-                            )
+                        // With `.modelFormat`, a model whose template writes XML
+                        // function calls (LFM3, Qwen3 Coder) or Gemma 4's calls is held
+                        // to that syntax rather than to the JSON envelope, which it
+                        // never writes. Once a tool result has come back since the
+                        // latest prompt, it may answer in text instead of calling a
+                        // tool, and that text is the reply; before that, it must call
+                        // one (see `encodeXMLFunctionToolCallingGrammar`).
+                        let ownFormatParser = Self.ownFormatParser(
+                            for: context.configuration.toolCallFormat,
+                            grammar: requiredToolCallGrammar)
+                        let allowsText = TranscriptConverter.toolOutputFollowsLatestPrompt(
+                            in: request.transcript)
+                        let toolCallingGrammar: String
+                        switch ownFormatParser == nil ? nil : context.configuration.toolCallFormat {
+                        case .gemma4?:
+                            toolCallingGrammar = try SchemaConverter.encodeGemma4ToolCallingGrammar(
+                                tools: requiredToolDefinitions, allowsText: allowsText)
+                        case .some:
+                            toolCallingGrammar =
+                                try SchemaConverter.encodeXMLFunctionToolCallingGrammar(
+                                    tools: requiredToolDefinitions, allowsText: allowsText)
+                        case nil:
+                            toolCallingGrammar = try SchemaConverter.encodeToolCallingGrammar(
+                                tools: requiredToolDefinitions)
+                        }
                         // The inner JSON envelope is still needed separately to
                         // seed `CompletionReserve` -- the wrapper tokens
                         // (`<tool_call>`, two `\n`s, `</tool_call>`) are small
@@ -1056,6 +1267,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                 requestedTemperature: request.generationOptions
                                     .temperature,
                                 samplingConfiguration: requestedSamplingConfiguration,
+                                prefillStepSize: prefillStepSize,
                                 reasoningEntryID: reasoningEntryID,
                                 responseEntryID: entryID,
                                 context: context, channel: channel)
@@ -1092,22 +1304,50 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                         var outputBuffer = ""
                         var incomplete = false
                         var generatedTokenCount: Int?
+                        var reusedPromptTokens: Int?
+                        // A prompt continued from a reasoning phase isn't one a snapshot holds.
+                        let promptCache: PromptCacheStore? =
+                            reusesPromptCache && reasoningTokenIDs.isEmpty
+                            ? await MLXLanguageModel.promptCache(
+                                modelID: modelID, capacity: promptCacheCapacity) : nil
                         do {
-                            generatedTokenCount = try GuidedGenerationLoop.run(
-                                input: phase2Input,
-                                context: context,
-                                constraint: constraint,
-                                maxTokens: phase2MaxTokens,
-                                vocabSize: Int(grammarTokenizer.vocabSize),
-                                completionReserve: completionReserve,
-                                hardReserve: hardReserve,
-                                closingBias: closingBias,
-                                whitespaceBias: whitespaceBias,
-                                whitespaceTokenIDs: whitespaceTokenIDs
-                            ) { text in
-                                outputBuffer += text
-                                GuidedGenerationDiagnosticSink.current?.recordEmit()
-                                return !Task.isCancelled
+                            if let turn,
+                                let row = try await turn.guided(
+                                    BatchedGuidedRequest(
+                                        input: phase2Input, constraint: constraint,
+                                        maxTokens: phase2MaxTokens,
+                                        completionReserve: completionReserve,
+                                        hardReserve: hardReserve, closingBias: closingBias,
+                                        whitespaceBias: whitespaceBias,
+                                        whitespaceTokenIDs: whitespaceTokenIDs,
+                                        diagnosticSink: GuidedGenerationDiagnosticSink.current),
+                                    vocabSize: Int(grammarTokenizer.vocabSize),
+                                    promptCache: promptCache)
+                            {
+                                outputBuffer = row.text
+                                reusedPromptTokens = row.reusedPromptTokenCount
+                                generatedTokenCount = try row.tokenCount.get()
+                            } else {
+                                generatedTokenCount = try GuidedGenerationLoop.run(
+                                    input: phase2Input,
+                                    context: context,
+                                    constraint: constraint,
+                                    maxTokens: phase2MaxTokens,
+                                    vocabSize: Int(grammarTokenizer.vocabSize),
+                                    completionReserve: completionReserve,
+                                    hardReserve: hardReserve,
+                                    closingBias: closingBias,
+                                    whitespaceBias: whitespaceBias,
+                                    whitespaceTokenIDs: whitespaceTokenIDs,
+                                    prefill: .init(
+                                        stepSize: prefillStepSize
+                                            ?? PrefillParameters.defaultStepSize),
+                                    promptCache: promptCache
+                                ) { text in
+                                    outputBuffer += text
+                                    GuidedGenerationDiagnosticSink.current?.recordEmit()
+                                    return !Task.isCancelled
+                                }
                             }
                         } catch GuidedGenerationError.incompleteOutput {
                             incomplete = true
@@ -1119,6 +1359,9 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
 
                         await emitRequiredToolCallEvent(
                             outputBuffer: outputBuffer,
+                            ownFormatParser: ownFormatParser,
+                            toolSpecs: toolSpecs,
+                            textReplyEntryID: entryID,
                             toolCallsEntryID: toolCallsEntryID,
                             channel: channel
                         )
@@ -1129,10 +1372,12 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                             // clamped ≤ total.
                             let reasoningCount = reasoningTokenIDs.count
                             let totalOutput = generatedTokenCount + reasoningCount
+                            // A row's own count: the store's last plan may be another row's.
                             await Self.emitUsage(
                                 input: .init(
                                     totalTokenCount: toolAwareInput.text.tokens.size,
-                                    cachedTokenCount: 0),
+                                    cachedTokenCount: reusedPromptTokens
+                                        ?? promptCache?.lastReusedTokenCount ?? 0),
                                 output: .init(
                                     totalTokenCount: totalOutput,
                                     reasoningTokenCount: Swift.min(reasoningCount, totalOutput)),
@@ -1149,9 +1394,13 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                             input: input,
                             modelID: modelID,
                             requestedMaxTokens: requestedMaxTokens,
+                            prefillStepSize: prefillStepSize,
+                            reusesPromptCache: reusesPromptCache,
+                            promptCacheCapacity: promptCacheCapacity,
                             entryID: entryID,
                             context: context,
-                            channel: channel)
+                            channel: channel,
+                            turn: turn)
                     } else {
                         try await runTextGeneration(
                             reasoningSetup: reasoningSetup,
@@ -1159,23 +1408,27 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                             requestedMaxTokens: requestedMaxTokens,
                             requestedTemperature: request.generationOptions.temperature,
                             samplingConfiguration: requestedSamplingConfiguration,
+                            prefillStepSize: prefillStepSize,
                             responseEntryID: entryID,
                             reasoningEntryID: reasoningEntryID,
                             context: context,
-                            channel: channel
+                            channel: channel,
+                            turn: turn
                         )
                     }
 
-                    Stream.gpu.synchronize()
+                    // Once a row is in a batch, the GPU is the batch's to settle.
+                    if turn?.holdsContext ?? true { Stream.gpu.synchronize() }
                 }
             } catch is CancellationError {
                 // Synchronize GPU before rethrowing to ensure in-flight operations complete.
-                // Without this, process teardown can crash with Metal assertions.
-                Stream.gpu.synchronize()
+                // Without this, process teardown can crash with Metal assertions. With
+                // batching, the turn settled its own work.
+                if batching == nil { Stream.gpu.synchronize() }
                 throw CancellationError()
             } catch {
                 // Synchronize GPU before rethrowing to ensure in-flight operations complete
-                Stream.gpu.synchronize()
+                if batching == nil { Stream.gpu.synchronize() }
                 // Re-map xgrammar errors to typed `LanguageModelError` cases
                 // where the cause is provably user input (see `mapGrammarError`).
                 // Internal-shim failures pass through unchanged.
@@ -1183,6 +1436,28 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                     throw Self.mapGrammarError(grammarError)
                 }
                 throw error
+            }
+        }
+
+        /// `container.perform`, or with `batching`, a turn of the model's `BatchScheduler`, in
+        /// which `body` may generate as a row of a batch.
+        private static func perform<V>(
+            on container: ModelContainer, batching: MLXLanguageModel.Batching?,
+            prefillStepSize: Int?, nonSendable values: consuming V,
+            _ body: @Sendable (ModelContext, V, BatchScheduler.Turn?) async throws -> Void
+        ) async throws {
+            guard let batching else {
+                try await container.perform(nonSendable: values) { context, values in
+                    try await body(context, values, nil)
+                }
+                return
+            }
+            try await BatchScheduler.perform(
+                on: container, batching: batching,
+                prefillStepSize: prefillStepSize ?? PrefillParameters.defaultStepSize,
+                nonSendable: values
+            ) { context, values, turn in
+                try await body(context, values, turn)
             }
         }
 
@@ -1202,6 +1477,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             requestedMaxTokens: Int?,
             requestedTemperature: Double?,
             samplingConfiguration: MLXSamplingConfiguration?,
+            prefillStepSize: Int?,
             reasoningEntryID: String,
             context: ModelContext,
             channel: LanguageModelExecutorGenerationChannel
@@ -1209,7 +1485,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             let params = Self.makeParameters(
                 maxTokens: requestedMaxTokens ?? Self.defaultMaxTokens,
                 requestedTemperature: requestedTemperature,
-                samplingConfiguration: samplingConfiguration)
+                samplingConfiguration: samplingConfiguration,
+                prefillStepSize: prefillStepSize)
             let format = context.configuration.toolCallFormat ?? .json
             var router = AllowedToolOutputRouter(
                 format: format,
@@ -1390,10 +1667,18 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             input: LMInput,
             modelID: String,
             requestedMaxTokens: Int?,
+            prefillStepSize: Int?,
+            reusesPromptCache: Bool,
+            promptCacheCapacity: Int? = nil,
             entryID: String,
             context: ModelContext,
-            channel: LanguageModelExecutorGenerationChannel
+            channel: LanguageModelExecutorGenerationChannel,
+            turn: BatchScheduler.Turn? = nil
         ) async throws {
+            let promptCache: PromptCacheStore? =
+                reusesPromptCache
+                ? await MLXLanguageModel.promptCache(
+                    modelID: modelID, capacity: promptCacheCapacity) : nil
             let grammarTokenizer = try await MLXLanguageModel.makeGrammarTokenizer(
                 modelID: modelID,
                 tokenizer: context.tokenizer)
@@ -1427,22 +1712,41 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
 
             var incomplete = false
             var generatedTokenCount: Int?
+            var reusedPromptTokens: Int?
             do {
-                generatedTokenCount = try GuidedGenerationLoop.run(
-                    input: input,
-                    context: context,
-                    constraint: constraint,
-                    maxTokens: maxTokens,
-                    vocabSize: Int(grammarTokenizer.vocabSize),
-                    completionReserve: completionReserve,
-                    hardReserve: hardReserve,
-                    closingBias: bias.closing,
-                    whitespaceBias: bias.whitespace,
-                    whitespaceTokenIDs: bias.whitespaceTokenIDs
-                ) { text in
-                    textContinuation.yield(text)
-                    GuidedGenerationDiagnosticSink.current?.recordEmit()
-                    return !Task.isCancelled
+                if let turn,
+                    let row = try await turn.guided(
+                        BatchedGuidedRequest(
+                            input: input, constraint: constraint, maxTokens: maxTokens,
+                            completionReserve: completionReserve, hardReserve: hardReserve,
+                            closingBias: bias.closing, whitespaceBias: bias.whitespace,
+                            whitespaceTokenIDs: bias.whitespaceTokenIDs,
+                            diagnosticSink: GuidedGenerationDiagnosticSink.current),
+                        vocabSize: Int(grammarTokenizer.vocabSize), promptCache: promptCache,
+                        onText: { _ = textContinuation.yield($0) })
+                {
+                    reusedPromptTokens = row.reusedPromptTokenCount
+                    generatedTokenCount = try row.tokenCount.get()
+                } else {
+                    generatedTokenCount = try GuidedGenerationLoop.run(
+                        input: input,
+                        context: context,
+                        constraint: constraint,
+                        maxTokens: maxTokens,
+                        vocabSize: Int(grammarTokenizer.vocabSize),
+                        completionReserve: completionReserve,
+                        hardReserve: hardReserve,
+                        closingBias: bias.closing,
+                        whitespaceBias: bias.whitespace,
+                        whitespaceTokenIDs: bias.whitespaceTokenIDs,
+                        prefill: .init(
+                            stepSize: prefillStepSize ?? PrefillParameters.defaultStepSize),
+                        promptCache: promptCache
+                    ) { text in
+                        textContinuation.yield(text)
+                        GuidedGenerationDiagnosticSink.current?.recordEmit()
+                        return !Task.isCancelled
+                    }
                 }
             } catch GuidedGenerationError.incompleteOutput {
                 incomplete = true
@@ -1465,7 +1769,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                 await Self.emitUsage(
                     input: .init(
                         totalTokenCount: input.text.tokens.size,
-                        cachedTokenCount: 0),
+                        cachedTokenCount: reusedPromptTokens
+                            ?? promptCache?.lastReusedTokenCount ?? 0),
                     output: .init(
                         totalTokenCount: generatedTokenCount,
                         reasoningTokenCount: 0),
@@ -1485,23 +1790,25 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             requestedMaxTokens: Int?,
             requestedTemperature: Double?,
             samplingConfiguration: MLXSamplingConfiguration?,
+            prefillStepSize: Int?,
             entryID: String,
             context: ModelContext,
-            channel: LanguageModelExecutorGenerationChannel
+            channel: LanguageModelExecutorGenerationChannel,
+            turn: BatchScheduler.Turn?
         ) async throws {
             // Use a finite default when the framework doesn't specify a
             // token limit; there's no grammar to stop the model naturally.
             let params = Self.makeParameters(
                 maxTokens: requestedMaxTokens ?? Self.defaultMaxTokens,
                 requestedTemperature: requestedTemperature,
-                samplingConfiguration: samplingConfiguration
+                samplingConfiguration: samplingConfiguration,
+                prefillStepSize: prefillStepSize
             )
 
-            for await generation in try generate(
-                input: input,
-                parameters: params,
-                context: context
-            ) {
+            let stream =
+                try turn?.text(input: input, parameters: params)
+                ?? generate(input: input, parameters: params, context: context)
+            for await generation in stream {
                 try Task.checkCancellation()
                 switch generation {
                 case .chunk(let text):
@@ -1521,10 +1828,17 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                         output: .init(
                             totalTokenCount: info.generationTokenCount, reasoningTokenCount: 0),
                         entryID: entryID, into: channel)
+                case .reasoning:
+                    // Dropped on purpose. Anything with a resolved config goes to
+                    // `runReasoning`, so reaching here means the caller did not declare
+                    // `.reasoning` and forwarding it would defeat the capability gate.
+                    break
                 case .toolCall(_):
                     break
                 case .rejectedToolCall(let rejection):
                     throw RejectedToolCallError(rejection)
+                case .steering:
+                    break
                 }
             }
         }
@@ -1537,10 +1851,12 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             requestedMaxTokens: Int?,
             requestedTemperature: Double?,
             samplingConfiguration: MLXSamplingConfiguration?,
+            prefillStepSize: Int?,
             responseEntryID: String,
             reasoningEntryID: String,
             context: ModelContext,
-            channel: LanguageModelExecutorGenerationChannel
+            channel: LanguageModelExecutorGenerationChannel,
+            turn: BatchScheduler.Turn?
         ) async throws {
             if let reasoning = reasoningSetup {
                 try await runReasoning(
@@ -1550,6 +1866,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                     requestedMaxTokens: requestedMaxTokens,
                     requestedTemperature: requestedTemperature,
                     samplingConfiguration: samplingConfiguration,
+                    prefillStepSize: prefillStepSize,
                     responseEntryID: responseEntryID,
                     reasoningEntryID: reasoningEntryID,
                     context: context,
@@ -1560,9 +1877,11 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                     requestedMaxTokens: requestedMaxTokens,
                     requestedTemperature: requestedTemperature,
                     samplingConfiguration: samplingConfiguration,
+                    prefillStepSize: prefillStepSize,
                     entryID: responseEntryID,
                     context: context,
-                    channel: channel)
+                    channel: channel,
+                    turn: turn)
             }
         }
 
@@ -1580,6 +1899,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             requestedMaxTokens: Int?,
             requestedTemperature: Double?,
             samplingConfiguration: MLXSamplingConfiguration?,
+            prefillStepSize: Int?,
             responseEntryID: String,
             reasoningEntryID: String,
             context: ModelContext,
@@ -1588,17 +1908,20 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             let params = Self.makeParameters(
                 maxTokens: requestedMaxTokens ?? Self.defaultMaxTokens,
                 requestedTemperature: requestedTemperature,
-                samplingConfiguration: samplingConfiguration
+                samplingConfiguration: samplingConfiguration,
+                prefillStepSize: prefillStepSize
             )
 
-            var emitter = ReasoningEventEmitter(
-                config: reasoningConfig, primedInside: primedInside)
+            // The collector matches the delimiters by token id when the tokenizer
+            // has them as single tokens, and scans the decoded text otherwise.
+            var collector = ReasoningTokenCollector(
+                config: reasoningConfig, primedInside: primedInside,
+                tokenizer: context.tokenizer)
             let format = context.configuration.toolCallFormat ?? .json
             var protocolDecoder = format.makeProtocolTokenStreamDecoder(
                 tokenizer: context.tokenizer,
                 tools: nil,
                 stopStrings: context.configuration.effectiveStopStrings)
-            var detokenizer = context.tokenizer.makeStreamingDetokenizer()
             var reasoningTokenCount = 0
             var completionInfo: GenerateCompletionInfo?
             let (stream, task) = try generateProtocolTokensTask(
@@ -1646,16 +1969,13 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                             // token count. Closing delimiters are deliberately
                             // attributed to reasoning until the emitter consumes
                             // them, then the final usage count is clamped.
-                            if emitter.isInsideReasoning {
+                            if collector.isInsideReasoning {
                                 reasoningTokenCount += 1
                             }
-                            detokenizer.append(token: token)
-                            if let chunk = detokenizer.next() {
-                                for segment in emitter.process(chunk) {
-                                    await Self.send(
-                                        segment, responseEntryID: responseEntryID,
-                                        reasoningEntryID: reasoningEntryID, channel: channel)
-                                }
+                            for segment in collector.ingest(token) {
+                                await Self.send(
+                                    segment, responseEntryID: responseEntryID,
+                                    reasoningEntryID: reasoningEntryID, channel: channel)
                             }
                         }
                     case .info(let info):
@@ -1692,13 +2012,12 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                 }
                 protocolDecoder = decoder
             } else {
-                let pending = detokenizer.finish().map { emitter.process($0) } ?? []
-                for segment in pending + emitter.finalize() {
+                for segment in collector.finalize() {
                     await Self.send(
                         segment, responseEntryID: responseEntryID,
                         reasoningEntryID: reasoningEntryID, channel: channel)
                 }
-                endedInsideReasoning = emitter.isInsideReasoning
+                endedInsideReasoning = collector.isInsideReasoning
             }
 
             // If generation ended while still inside a thinking block, the model
@@ -1789,6 +2108,18 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             }
         }
 
+        /// The effective thinking state for a `.templateFlag` model: an
+        /// unspecified level defers to the template's own `defaultOn`.
+        ///
+        /// Resolve through this rather than collapsing the optional at the call site.
+        /// Reading `nil` as "on" holds only for a `defaultOn: true` family and
+        /// disagrees with the rendered prompt for Gemma 4, which defaults off.
+        static func thinkingEnabled(
+            for level: ContextOptions.ReasoningLevel?, defaultOn: Bool
+        ) -> Bool {
+            thinkingEnabled(for: level) ?? defaultOn
+        }
+
         /// Decodes the rendered prompt's tail and asks whether it ends inside an
         /// open reasoning block (some model families prefill the opening
         /// delimiter).
@@ -1817,10 +2148,9 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         private static func reasoningPrimedInside(
             input: LMInput, config: ReasoningConfig, tokenizer: any Tokenizer
         ) -> Bool {
-            let tokens = input.text.tokens.asArray(Int.self)
-            let renderedTail = tokenizer.decode(tokenIds: Array(tokens.suffix(64)))
-            return ReasoningEventEmitter.promptEndsInsideReasoning(
-                renderedPromptTail: renderedTail, config: config)
+            ReasoningEventEmitter.promptEndsInsideReasoning(
+                promptTokens: input.text.tokens.asArray(Int.self), config: config,
+                tokenizer: tokenizer)
         }
 
         /// Think-then-call Phase 1: generate reasoning unconstrained until
@@ -1843,6 +2173,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             maxTokens: Int,
             requestedTemperature: Double?,
             samplingConfiguration: MLXSamplingConfiguration?,
+            prefillStepSize: Int?,
             reasoningEntryID: String,
             responseEntryID: String,
             context: ModelContext,
@@ -1851,7 +2182,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             let params = Self.makeParameters(
                 maxTokens: maxTokens,
                 requestedTemperature: requestedTemperature,
-                samplingConfiguration: samplingConfiguration
+                samplingConfiguration: samplingConfiguration,
+                prefillStepSize: prefillStepSize
             )
             var collector = ReasoningTokenCollector(
                 config: config, primedInside: primedInside, tokenizer: context.tokenizer
@@ -1910,13 +2242,53 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
         /// guided path emits a single `.toolCallDelta` with the arguments JSON
         /// and a freshly minted toolCallID.
         ///
-        /// Required mode never degrades malformed or partial output into a
-        /// response event.
+        /// With `ownFormatParser` (the grammar held the model to its own call
+        /// syntax), the buffer is read by `readOwnFormatOutput`.
+        /// A call is emitted as the tool call. Where the grammar allowed
+        /// text and the model replied in text instead, that text is emitted
+        /// as the response under `textReplyEntryID`, as the Core AI port of
+        /// LFM3-Omni does, so the caller can ask again for the call. A
+        /// `<tool_call>` that doesn't parse, such as a call cut off at the
+        /// token limit, emits nothing, as in the envelope path; the caller
+        /// gets `incompleteOutput` metadata when the limit was hit.
+        ///
+        /// Otherwise, required mode never degrades malformed or partial output
+        /// into a response event.
         private func emitRequiredToolCallEvent(
             outputBuffer: String,
+            ownFormatParser: (any ToolCallParser)? = nil,
+            toolSpecs: [[String: any Sendable]] = [],
+            textReplyEntryID: String? = nil,
             toolCallsEntryID: String,
             channel: LanguageModelExecutorGenerationChannel
         ) async {
+            if let ownFormatParser {
+                switch Self.readOwnFormatOutput(
+                    outputBuffer, parser: ownFormatParser, toolSpecs: toolSpecs)
+                {
+                case .call(let name, let argumentsJSON):
+                    GuidedGenerationDiagnosticSink.current?.recordParse(
+                        parsedAsToolCall: true, parsedName: name)
+                    await Self.emitToolCall(
+                        id: UUID().uuidString,
+                        name: name,
+                        arguments: argumentsJSON,
+                        entryID: toolCallsEntryID,
+                        into: channel)
+                case .text(let text):
+                    GuidedGenerationDiagnosticSink.current?.recordParse(
+                        parsedAsToolCall: false, parsedName: nil)
+                    if let textReplyEntryID {
+                        await Self.emit(
+                            text: text, entryID: textReplyEntryID, destination: .response,
+                            into: channel)
+                    }
+                case .unreadableCall, .empty:
+                    GuidedGenerationDiagnosticSink.current?.recordParse(
+                        parsedAsToolCall: false, parsedName: nil)
+                }
+                return
+            }
             let unwrapped = Self.unwrapToolCallMarkers(outputBuffer)
             let data = Data(unwrapped.utf8)
             guard
@@ -1945,6 +2317,66 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                 arguments: argumentsJSON,
                 entryID: toolCallsEntryID,
                 into: channel)
+        }
+
+        /// The parser for a required call held to the model's own syntax, or `nil`
+        /// where the call is held to the JSON envelope: with `.jsonEnvelope`, or for
+        /// a format with no grammar of its own. XML function calls (LFM3, Qwen3
+        /// Coder) and Gemma 4's calls have one.
+        static func ownFormatParser(
+            for format: ToolCallFormat?, grammar: MLXLanguageModel.RequiredToolCallGrammar
+        ) -> (any ToolCallParser)? {
+            guard grammar == .modelFormat else { return nil }
+            switch format {
+            case .xmlFunction?, .qwen35?, .gemma4?:
+                return format?.createParser()
+            default:
+                return nil
+            }
+        }
+
+        /// What a required-mode output under the model's own call syntax holds.
+        enum OwnFormatOutput: Equatable {
+            /// One call, with its arguments as JSON.
+            case call(name: String, argumentsJSON: String)
+            /// Text and no call: the model's reply.
+            case text(String)
+            /// A `<tool_call>` that doesn't parse, such as a call cut off at
+            /// the token limit. Its markup is never a reply.
+            case unreadableCall
+            /// Only whitespace.
+            case empty
+        }
+
+        /// Reads `buffer`, the output of the model's own-syntax grammar
+        /// (`encodeXMLFunctionToolCallingGrammar`, `encodeGemma4ToolCallingGrammar`).
+        ///
+        /// The call starts at the parser's start tag (`<tool_call>`, `<|tool_call>`);
+        /// any text before it (where the grammar allows text) is dropped. It counts
+        /// only once it's closed: the grammar always ends a call with the end tag
+        /// (`</tool_call>`, `<tool_call|>`), so a call without it was cut off, even
+        /// where the parser would accept it. The format's own parser reads it with
+        /// the tools' schemas, so a parameter's text becomes the type its schema
+        /// declares. A buffer with no start tag is a text reply.
+        static func readOwnFormatOutput(
+            _ buffer: String, parser: any ToolCallParser, toolSpecs: [[String: any Sendable]]
+        ) -> OwnFormatOutput {
+            let startTag = parser.startTag ?? "<tool_call>"
+            let endTag = parser.endTag ?? "</tool_call>"
+            guard let start = buffer.range(of: startTag) else {
+                let text = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                return text.isEmpty ? .empty : .text(text)
+            }
+            let content = String(buffer[start.lowerBound...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard content.hasSuffix(endTag),
+                let call = parser.parse(content: content, tools: toolSpecs),
+                let argumentsData = try? JSONEncoder().encode(call.function.arguments),
+                let argumentsJSON = String(data: argumentsData, encoding: .utf8)
+            else {
+                return .unreadableCall
+            }
+            return .call(name: call.function.name, argumentsJSON: argumentsJSON)
         }
 
         /// Strips Qwen-style `<tool_call>\n...\n</tool_call>` wrapper markers

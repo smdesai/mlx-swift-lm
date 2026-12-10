@@ -45,9 +45,12 @@ public struct Gemma4Configuration: Codable, Sendable {
 
 // MARK: - Model
 
-public class Gemma4Model: Module, LLMModel, KVCacheDimensionProvider {
+public class Gemma4Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEmbeddingsProviding {
+    public var inputOnlyEmbeddings: [Embedding] { languageModel.inputOnlyEmbeddings }
+
     public var vocabularySize: Int { languageModel.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }
+    public var kvCacheStart: KVCacheStart { .deferred }
 
     /// The text model, exposed at `@_spi(GemmaEncoder)` scope.
     ///
@@ -106,6 +109,12 @@ public class Gemma4Model: Module, LLMModel, KVCacheDimensionProvider {
     }
 }
 
+extension Gemma4Model: ModelComponentsProviding {
+    public var modelComponents: [ModelComponent: [CheckpointComponent]] {
+        Gemma4Checkpoint.components
+    }
+}
+
 // MARK: - LoRA
 
 extension Gemma4Model: LoRAModel {
@@ -118,4 +127,8 @@ extension Gemma4Model: LoRAModel {
 
 extension Gemma4Model {
     public var toolCallFormat: ToolCallFormat? { .gemma4 }
+
+    /// Gemma 4 brackets its thinking in labeled channels rather than a delimiter
+    /// pair (see `ReasoningConfig.gemma4`).
+    public var reasoningConfig: ReasoningConfig? { .gemma4 }
 }

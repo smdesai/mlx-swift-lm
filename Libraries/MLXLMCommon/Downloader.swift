@@ -77,6 +77,7 @@ public struct ResolvedModelConfiguration: Sendable {
     public var toolCallFormat: ToolCallFormat?
     public var reasoningConfig: ReasoningConfig?
     public var messageGenerator: (any MessageGenerator)?
+    public var generationConfig: GenerationConfigFile?
 
     /// How to choose the safetensors files holding the model's weights.
     ///
@@ -90,6 +91,9 @@ public struct ResolvedModelConfiguration: Sendable {
     /// - ``ModelConfiguration/excludedComponents``
     public var excludedComponents: Set<ModelComponent>
 
+    /// Storage for supported frozen, lookup-only embedding tables.
+    public var embeddingStorage: EmbeddingStoragePolicy
+
     public init(
         modelDirectory: URL,
         tokenizerDirectory: URL,
@@ -101,8 +105,10 @@ public struct ResolvedModelConfiguration: Sendable {
         toolCallFormat: ToolCallFormat?,
         reasoningConfig: ReasoningConfig? = nil,
         messageGenerator: (any MessageGenerator)? = nil,
+        generationConfig: GenerationConfigFile? = nil,
         weightFileSelection: WeightFileSelection = .automatic,
-        excludedComponents: Set<ModelComponent> = []
+        excludedComponents: Set<ModelComponent> = [],
+        embeddingStorage: EmbeddingStoragePolicy = .automatic
     ) {
         self.modelDirectory = modelDirectory
         self.tokenizerDirectory = tokenizerDirectory
@@ -114,8 +120,10 @@ public struct ResolvedModelConfiguration: Sendable {
         self.toolCallFormat = toolCallFormat
         self.reasoningConfig = reasoningConfig
         self.messageGenerator = messageGenerator
+        self.generationConfig = generationConfig
         self.weightFileSelection = weightFileSelection
         self.excludedComponents = excludedComponents
+        self.embeddingStorage = embeddingStorage
     }
 }
 
@@ -133,6 +141,7 @@ extension ResolvedModelConfiguration {
             eosTokenIds: [],
             toolCallFormat: nil,
             reasoningConfig: nil,
-            messageGenerator: nil)
+            messageGenerator: nil,
+            generationConfig: nil)
     }
 }

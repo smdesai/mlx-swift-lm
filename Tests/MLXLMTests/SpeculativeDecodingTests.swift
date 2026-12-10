@@ -2,7 +2,7 @@
 
 import Foundation
 import MLX
-import MLXLLM
+@_spi(Testing) import MLXLLM
 import MLXNN
 import MLXScriptedLM
 import Testing
@@ -18,16 +18,8 @@ struct SpeculativeDecodingTests {
 
     init() {
         let processor = TestInputProcessor()
-        let modelConfig = Gemma3TextConfiguration(
-            modelType: "text",
-            hiddenSize: 64, hiddenLayers: 8, intermediateSize: 64,
-            attentionHeads: 4, headDim: 64,
-            rmsNormEps: 0.00001, vocabularySize: 100, kvHeads: 4,
-            ropeTheta: 1_000_000, ropeLocalBaseFreq: 10_000,
-            ropeTraditional: false, queryPreAttnScalar: 256,
-            slidingWindow: 512, slidingWindowPattern: 6,
-            maxPositionEmbeddings: 32768
-        )
+        let modelConfig = Gemma3TextConfiguration.smallConfiguration(
+            vocabularySize: 100)
 
         let mainModel = Gemma3TextModel(modelConfig)
 
@@ -363,6 +355,7 @@ private final class CacheTrackingTransitionModel: Module, LanguageModel,
 {
     let vocabularySize: Int
     var kvHeads: [Int] { [1] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(vocabularySize: Int) {
         self.vocabularySize = vocabularySize
@@ -403,6 +396,7 @@ private final class CacheTrackingTransitionModel: Module, LanguageModel,
 private final class StableTransitionLanguageModel: Module, LanguageModel, KVCacheDimensionProvider {
     let vocabularySize: Int
     var kvHeads: [Int] { [] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(vocabularySize: Int) {
         self.vocabularySize = vocabularySize
@@ -442,6 +436,7 @@ private final class DivergentTransitionLanguageModel: Module, LanguageModel,
 {
     let vocabularySize: Int
     var kvHeads: [Int] { [] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     init(vocabularySize: Int) {
         self.vocabularySize = vocabularySize

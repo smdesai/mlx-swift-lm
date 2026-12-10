@@ -79,12 +79,11 @@ final class Qwen35VLMNextNPredictor: Module {
     }
 }
 
-public final class Qwen35VLMNextNDraftModel: Module, StatefulMTPDrafterModel {
+public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
     public let configuration: Qwen35Configuration.TextConfiguration
     public let maximumBlockSize: Int? = 2
     public let requiresSharedTargetKV = false
     public let requiresPromptPrefill = true
-    public let requiresGreedySampling = true
     private let checkpointPolicy: Qwen35CheckpointPolicy
 
     @ModuleInfo(key: "mtp") var mtp: Qwen35VLMNextNPredictor
@@ -121,12 +120,32 @@ public final class Qwen35VLMNextNDraftModel: Module, StatefulMTPDrafterModel {
                 preconvertedNorms: preconvertedNorms))
     }
 
-    public func makeState(parameters: GenerateParameters?) -> MTPDrafterState {
-        MTPDrafterState(cache: mtp.newCache())
+    public func validateCompatibility(with target: any LanguageModel) throws {
+        guard let target = target as? Qwen35 else {
+            throw MTPDrafterCompatibilityError.incompatibleTarget(
+                drafter: "Qwen35VLMNextNDraftModel",
+                expected: "a Qwen3.5 VLM target",
+                actual: String(describing: type(of: target))
+            )
+        }
+
+        let targetConfiguration = target.config.textConfiguration
+        guard
+            targetConfiguration.hiddenSize == configuration.hiddenSize,
+            targetConfiguration.vocabularySize == configuration.vocabularySize
+        else {
+            throw MTPDrafterCompatibilityError.incompatibleTarget(
+                drafter: "Qwen35VLMNextNDraftModel",
+                expected: "a Qwen3.5 VLM target with hidden size \(configuration.hiddenSize) "
+                    + "and vocabulary size \(configuration.vocabularySize)",
+                actual: "\(type(of: target)) with hidden size \(targetConfiguration.hiddenSize) "
+                    + "and vocabulary size \(targetConfiguration.vocabularySize)"
+            )
+        }
     }
 
-    public func isCompatible(with target: any LanguageModel) -> Bool {
-        target is Qwen35
+    public func makeState(parameters: GenerateParameters?) -> MTPDrafterState {
+        MTPDrafterState(cache: mtp.newCache())
     }
 
     public func prepareDrafterState(
@@ -134,7 +153,7 @@ public final class Qwen35VLMNextNDraftModel: Module, StatefulMTPDrafterModel {
         promptTokens: MLXArray,
         targetHidden: MLXArray,
         firstBonus: MLXArray,
-        positionDeltas _: MLXArray?,
+        positionDeltas: MLXArray?,
         state: inout MTPDrafterState,
         sampler: any LogitSampler
     ) {
@@ -152,13 +171,66 @@ public final class Qwen35VLMNextNDraftModel: Module, StatefulMTPDrafterModel {
         state.nextPosition = 0
         let mtpHidden = mtp(
             inputsEmbeds: inputEmbedding(shifted), hiddenStates: hidden,
-            cache: state.cache, positionOffset: 0, positionDeltas: nil)
+            cache: state.cache, positionOffset: 0, positionDeltas: positionDeltas)
         state.nextPosition = shifted.dim(1)
         state.seedHidden = mtpHidden[0..., (-1)..., 0...]
         state.seedToken = sampleMTPSeed(
             hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
             lmHead: target.languageModel.lmHead, sampler: sampler)
         state.proposalAppended = 0
+    }
+
+    public func finalizeDrafterState(
+        target _: any LanguageModel,
+        targetBoundaryHidden _: MLXArray,
+        targetProcessedTokenCount: Int,
+        discardedTargetTokens: Int,
+        positionDeltas _: MLXArray?,
+        state: inout MTPDrafterState
+    ) -> Bool {
+        finalizeShiftedMTPDrafterState(
+            targetProcessedTokenCount: targetProcessedTokenCount,
+            discardedTargetTokens: discardedTargetTokens,
+            state: &state)
+    }
+
+    public func resumeDrafterState(
+        target: any LanguageModel,
+        suffixTokens: MLXArray,
+        suffixTargetHidden: MLXArray,
+        targetBoundaryHidden: MLXArray,
+        firstBonus: MLXArray,
+        positionDeltas: MLXArray?,
+        state: inout MTPDrafterState,
+        sampler: any LogitSampler
+    ) -> Bool {
+        guard let target = target as? Qwen35 else { return false }
+        let suffix = normalizedMTPTokenBatch(suffixTokens)
+        let suffixLength = suffix.dim(-1)
+        guard suffixLength > 0,
+            suffixTargetHidden.dim(1) >= suffixLength,
+            targetBoundaryHidden.dim(1) == 1,
+            state.proposalAppended == 0,
+            state.cache.allSatisfy({ $0.offset == state.nextPosition })
+        else { return false }
+
+        let targetEmbedTokens = target.languageModel.model.embedTokens
+        let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
+        let tokens = concatenated(
+            [suffix, normalizedMTPColumn(firstBonus)], axis: 1)
+        let hiddens = concatenated(
+            [targetBoundaryHidden, suffixTargetHidden[0..., ..<suffixLength, 0...]], axis: 1)
+        let mtpHidden = mtp(
+            inputsEmbeds: inputEmbedding(tokens), hiddenStates: hiddens,
+            cache: state.cache, positionOffset: state.nextPosition,
+            positionDeltas: positionDeltas)
+        state.nextPosition += tokens.dim(1)
+        state.seedHidden = mtpHidden[0..., (-1)..., 0...]
+        state.seedToken = sampleMTPSeed(
+            hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
+            lmHead: target.languageModel.lmHead, sampler: sampler)
+        state.proposalAppended = 0
+        return state.cache.allSatisfy { $0.offset == state.nextPosition }
     }
 
     public func draftBlock(
@@ -328,5 +400,54 @@ func qwen35MTPPositionIds(
 extension Qwen35VLMNextNDraftModel: ModelConversionMetadataProvider {
     public var modelConversionMetadata: [String: String] {
         [Qwen35CheckpointPolicy.normMetadataKey: "scale"]
+    }
+}
+
+/// Standalone Qwen MTP checkpoints ship an empty `vision_config` for text and
+/// multimodal targets alike. The multimodal drafter therefore lives in its own
+/// registry, so neither configuration shape nor registration order selects it.
+extension Qwen35VLMNextNDraftModel: MTPDrafterArchitecture {
+    /// How a checkpoint stores the drafter.
+    private enum Layout {
+        /// The head inside a target checkpoint.
+        case embedded
+        /// A standalone drafter, with its norms already converted.
+        case standalone
+    }
+
+    private static let layouts: [String: Layout] = [
+        "qwen3_5": .embedded, "qwen3_5_moe": .embedded,
+        "qwen3_8": .embedded, "qwen3_8_moe": .embedded,
+        "qwen3_5_mtp": .standalone, "qwen3_8_mtp": .standalone,
+    ]
+
+    public static var modelTypes: [String] { layouts.keys.sorted() }
+
+    public static var registry: MTPDrafterTypeRegistry.Kind { .visionLanguage }
+
+    public convenience init(modelType: String, configuration: Data) throws {
+        let checkpoint = try JSONDecoder.json5().decode(
+            Qwen35MTPCheckpointConfiguration.self, from: configuration)
+        switch Self.layouts[modelType] {
+        case .embedded:
+            self.init(checkpoint.textConfiguration)
+        case .standalone:
+            self.init(
+                checkpoint.textConfiguration,
+                checkpointPolicy: .init(modelType: checkpoint.modelType, preconvertedNorms: true))
+        case nil:
+            throw ModelFactoryError.unsupportedModelType(modelType)
+        }
+    }
+}
+
+/// The fields a drafter reads from a Qwen3.5 checkpoint, whatever its `vision_config`.
+private struct Qwen35MTPCheckpointConfiguration: Decodable {
+    let modelType: String
+    let textConfiguration: Qwen35Configuration.TextConfiguration
+
+    enum CodingKeys: String, CodingKey {
+        case modelType = "model_type"
+        case textConfiguration = "text_config"
     }
 }

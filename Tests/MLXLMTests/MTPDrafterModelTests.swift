@@ -14,7 +14,7 @@ import Testing
 private final class MockMTPDrafter: Module, MTPDrafterModel {
     private(set) var draftCallCount = 0
 
-    func isCompatible(with target: any LanguageModel) -> Bool { true }
+    func validateCompatibility(with _: any LanguageModel) throws {}
 
     func draftBlock(
         target: any LanguageModel,
@@ -86,6 +86,7 @@ func testMTPDrafterContainerPerform() async {
 /// Minimal LanguageModel implementation for test plumbing only.
 private final class DummyLanguageModel: Module, LanguageModel, KVCacheDimensionProvider {
     var kvHeads: [Int] { [] }
+    var kvCacheStart: KVCacheStart { .deferred }
 
     func prepare(
         _ input: LMInput, cache: [KVCache], state _: LMOutput.State?, prefill _: PrefillParameters

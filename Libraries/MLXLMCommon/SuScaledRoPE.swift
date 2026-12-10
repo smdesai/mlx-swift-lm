@@ -70,6 +70,7 @@ public class SuScaledRoPE: Module, OffsetLayer, ArrayOffsetLayer {
             freqs: _freqs
         )
     }
+
 }
 
 /// Backward compatibility alias.

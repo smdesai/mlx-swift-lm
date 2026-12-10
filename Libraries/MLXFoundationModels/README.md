@@ -57,12 +57,12 @@ if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
             }
             return cache.repoDirectory(repo: repo, kind: .model)
         },
-        load: { configuration, progressHandler in
+        load: { configuration, progress in
             try await loadModelContainer(
                 from: #hubDownloader(),
                 using: #huggingFaceTokenizerLoader(),
                 configuration: configuration,
-                progressHandler: progressHandler)
+                progress: progress)
         })
     let session = LanguageModelSession(model: model)
 }
@@ -78,6 +78,36 @@ Declare what a model may do with the `capabilities:` list at construction. Decla
 | `.toolCalling` | Expose Swift `Tool`s to the model. |
 | `.reasoning` | Run "thinking" models that emit a reasoning trace. |
 | `.vision` | Accept image inputs. |
+
+### The schema in the prompt
+
+During guided generation, `MLXLanguageModel` adds the response schema, including its `@Guide` descriptions, to the session's system prompt, so the model knows what each property is for. To leave the prompt unchanged, pass `includeSchemaInPrompt: false`. The grammar enforces the structure either way, but including the schema directly gives the model more information about what it's generating.
+
+Consider `includeSchemaInPrompt: false` when:
+- The schema is large relative to the model's context. Every guided request carries the full schema JSON, which also adds prefill time before the first token.
+- Your instructions or prompt already describe the response.
+- You want to control the wording or placement within the transcript, such as in cases where multiple different schemas are used within a single session.
+
+## Batching
+
+Requests to one loaded model run one at a time by default: a request that arrives while another generates waits for it. Pass `batching:` to serve requests that overlap as one batch instead, such as several agents running at once:
+
+```swift
+let model = MLXLanguageModel(
+    configuration: configuration,
+    capabilities: [.guidedGeneration, .toolCalling],
+    batching: .init(maxRows: 4, companionWait: .milliseconds(20)),
+    weightsLocation: weightsLocation,
+    load: load)
+```
+
+A request that arrives while others are waiting or generating joins one running batch as its own row, and leaves when it finishes. Every step of the batch reads all its rows' next tokens in one forward pass. Each request keeps its own sampling, grammar (typed answers and required tool calls), token budget, streamed text, usage and errors. With greedy sampling, a request writes what it writes alone.
+
+- **Alone, as before.** A request that finds the model idle waits up to `companionWait` for others. If none arrives, it runs exactly as without batching.
+- **Prompt reuse.** A row continues from the longest prompt snapshot it extends, as a request alone does, and its whole prompt is kept once the batch has read it. So an agent's next turn reads only what's new, batched or not. The store keeps two snapshots per row (at least four), so that interleaved conversations don't push each other's out.
+- **What runs as a row.** Unconstrained text, typed answers and required tool calls, for prompts of tokens alone. Anything else (allowed tool calls, reasoning, images) runs alone between the batch's steps. Up to `maxRows` requests generate at once; the rest wait for a row to finish.
+- **Prompts read together.** Rows that join in the same pause between steps have their prompts read as one batch. New prompts that start with the same 64 or more tokens, such as several requests to one agent, have what they share read once; each row then continues from its own copy. The rest is read as one batch: new prompts left-padded to the longest, and prompts that continue cached prefixes right-padded, with each row's padding then moved to its left. Prompts more than 64 tokens apart in length are read in separate batches. A batch's forward pass holds at most `prefillStepSize` tokens in all, as one prompt's does, so memory stays as it is for one. A prompt is read alone when its cache isn't a plain attention cache, such as LFM3's convolution state. Pass `readsPromptsTogether: false` to read every prompt alone before its row joins.
+- **Which models.** A batch pads its rows, so only a model that rotates each row by its own position (`BatchPositionedModel`) is batched. These are listed in MLXLLM's and MLXVLM's `BatchPositionedModels.swift`, each checked by a test: in MLXLLM, Gemma 4, LFM3, Llama and Mistral, Qwen 2 and 3 (and Qwen 3 MoE), Gemma 1 to 3, Phi, the Olmo, GLM 4, Granite, Mixtral and others with plain attention; in MLXVLM, Gemma 3 and 4, LFM3-Omni, LFM2-VL, Qwen 2 and 2.5 VL, Idefics3, Mistral 3, Pixtral and FastVLM. Any other model, such as the hybrid Qwen 3.5 and Qwen 3 Next, runs every request alone, as without batching.
 
 ## Availability
 

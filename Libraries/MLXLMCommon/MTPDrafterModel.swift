@@ -4,6 +4,19 @@ import Foundation
 import MLX
 import MLXNN
 
+/// A target model cannot provide the architecture-specific state required by
+/// an MTP drafter.
+public enum MTPDrafterCompatibilityError: Error, Sendable, Equatable, LocalizedError {
+    case incompatibleTarget(drafter: String, expected: String, actual: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .incompatibleTarget(let drafter, let expected, let actual):
+            "\(drafter) requires \(expected); received \(actual)."
+        }
+    }
+}
+
 /// Protocol for Multi-Token Prediction (MTP) speculative drafter models.
 ///
 /// Mirrors `EmbeddingModel`'s relationship to `BaseLanguageModel`: this
@@ -43,10 +56,28 @@ public protocol MTPDrafterModel: BaseLanguageModel {
     /// its first proposal. Qwen's private decoder cache requires this.
     var requiresPromptPrefill: Bool { get }
 
-    /// Whether this drafter is currently supported only for greedy decoding.
-    /// This keeps stochastic generation on the ordinary target path until a
-    /// probability-ratio acceptance sampler is available.
+    /// Whether this drafter is supported only for greedy decoding.
+    ///
+    /// A drafter that draws every proposal through the `sampler` it receives,
+    /// or that drafts without drawing, supports sampled decoding: the verifier
+    /// keeps its drafts with the probability-ratio rule.
     var requiresGreedySampling: Bool { get }
+
+    /// Validate that `target` provides the architecture-specific state and
+    /// model structure required by this drafter.
+    ///
+    /// Callers must invoke this before prefill or drafting. Implementations
+    /// should keep this check side-effect free and throw
+    /// ``MTPDrafterCompatibilityError`` for unsupported pairings.
+    func validateCompatibility(with target: any LanguageModel) throws
+
+    /// Target decoder-layer outputs required by the drafter.
+    ///
+    /// Layer indices use the target model's zero-based decoder-layer numbering.
+    /// `nil` means the drafter consumes the target model's ordinary final hidden
+    /// representation. DFlash/DSpark-style drafters return the exact feature
+    /// taps recorded in their checkpoint configuration.
+    var targetLayerIds: [Int]? { get }
 
     /// K-step drafting from a constant position.
     ///
@@ -89,10 +120,55 @@ public protocol MTPDrafterModel: BaseLanguageModel {
 }
 
 extension MTPDrafterModel {
+    public func isCompatible(with target: any LanguageModel) -> Bool {
+        (try? validateCompatibility(with: target)) != nil
+    }
+
     public var maximumBlockSize: Int? { nil }
     public var requiresSharedTargetKV: Bool { true }
     public var requiresPromptPrefill: Bool { false }
     public var requiresGreedySampling: Bool { false }
+    public var targetLayerIds: [Int]? { nil }
+}
+
+/// A drafter that ``MTPDrafterTypeRegistry`` creates from `config.json`.
+///
+/// The library's drafters conform, and each module lists them through
+/// ``ModelFactoryTrampoline/drafters()``. Register another architecture with
+/// ``MTPDrafterTypeRegistry/register(_:)``.
+public protocol MTPDrafterArchitecture: MTPDrafterModel {
+    /// The `model_type` values of the drafter's checkpoints.
+    static var modelTypes: [String] { get }
+
+    /// The registry that creates the drafter. The default is `.shared`.
+    static var registry: MTPDrafterTypeRegistry.Kind { get }
+
+    /// The `architectures` entry of the drafter's checkpoints, when other
+    /// architectures share its `model_type`. The default, `nil`, accepts every
+    /// checkpoint of its model types.
+    static var architecture: String? { get }
+
+    /// Creates the drafter from the `config.json` of a `modelType` checkpoint.
+    init(modelType: String, configuration: Data) throws
+}
+
+extension MTPDrafterArchitecture {
+    public static var registry: MTPDrafterTypeRegistry.Kind { .shared }
+
+    public static var architecture: String? { nil }
+
+    /// Whether the checkpoint with `configuration` is this drafter's.
+    static func reads(_ configuration: Data) -> Bool {
+        guard let architecture else { return true }
+        let checkpoint = try? JSONDecoder.json5().decode(
+            CheckpointArchitectures.self, from: configuration)
+        return checkpoint?.architectures?.contains(architecture) == true
+    }
+}
+
+/// The `config.json` field that tells drafters with a shared `model_type` apart.
+private struct CheckpointArchitectures: Decodable {
+    let architectures: [String]?
 }
 
 /// Target-side capability for rewinding an in-place speculative verify pass.
@@ -102,6 +178,22 @@ extension MTPDrafterModel {
 /// select an in-place path whose recurrent checkpoint is too shallow.
 public protocol SpeculativeCacheRewindModel {
     var maximumNativeTargetCacheRewind: Int { get }
+}
+
+/// Target-side capability for aggregating per-token drafter hidden states across
+/// prefill chunks when `mtpEmitFlagKey` is set.
+///
+/// ``MTPSpeculativeTokenIterator`` otherwise forces `.unchunked` prefill when a
+/// drafter requires full-prompt hidden states so targets that only emit the last
+/// chunk's rows still populate every prompt position. Conforming targets
+/// concatenate per-chunk hidden states themselves, letting the iterator keep the
+/// caller's ``PrefillParameters`` chunking schedule.
+public protocol MTPChunkedPromptPrefillModel {
+    var supportsChunkedPromptPrefill: Bool { get }
+}
+
+extension MTPChunkedPromptPrefillModel {
+    public var supportsChunkedPromptPrefill: Bool { true }
 }
 
 /// Per-stream state for MTP drafters that need their own transient storage.
@@ -185,6 +277,97 @@ public protocol StatefulMTPDrafterModel: MTPDrafterModel {
         state: inout MTPDrafterState,
         sampler: any LogitSampler
     )
+}
+
+/// Optional capability for stateful MTP drafters whose private state can be
+/// normalized at a generation boundary and resumed from a later prompt suffix.
+///
+/// `ChatSession` deliberately does not know how a drafter's cache is shifted,
+/// which seed values are speculative, or how target hidden states must be
+/// paired with suffix tokens. The MTP iterator owns that lifecycle and calls
+/// this interface at the model seam. Stateful drafters that do not conform are
+/// still usable for cold generations; a warm target cache continues without
+/// speculation rather than combining it with a fresh drafter state.
+public protocol ResumableMTPDrafterModel: StatefulMTPDrafterModel {
+    /// Convert `state` to a canonical boundary after the target cache has
+    /// discarded any verified-but-unemitted lookahead.
+    ///
+    /// Return `false` when the private state cannot be proven to represent the
+    /// supplied target position. The caller then keeps the target cache and
+    /// drops only the MTP continuation.
+    func finalizeDrafterState(
+        target: any LanguageModel,
+        targetBoundaryHidden: MLXArray,
+        targetProcessedTokenCount: Int,
+        discardedTargetTokens: Int,
+        positionDeltas: MLXArray?,
+        state: inout MTPDrafterState
+    ) -> Bool
+
+    /// Extend a canonical boundary over a prompt suffix and prime the next
+    /// speculative round.
+    ///
+    /// `targetBoundaryHidden` is the hidden state of the final token already
+    /// represented by the warm target cache. `suffixTargetHidden` contains one
+    /// row per newly evaluated suffix token, and `firstBonus` is the token
+    /// sampled after that suffix.
+    func resumeDrafterState(
+        target: any LanguageModel,
+        suffixTokens: MLXArray,
+        suffixTargetHidden: MLXArray,
+        targetBoundaryHidden: MLXArray,
+        firstBonus: MLXArray,
+        positionDeltas: MLXArray?,
+        state: inout MTPDrafterState,
+        sampler: any LogitSampler
+    ) -> Bool
+}
+
+/// Normalize a shifted drafter cache at a resumable target boundary.
+///
+/// Shifted MTP drafters pair each input token with the target hidden state from
+/// the preceding position. At a generation boundary their private cache must
+/// therefore end one position before the target cache so the saved boundary
+/// hidden state can bridge the next prompt suffix.
+package func finalizeShiftedMTPDrafterState(
+    targetProcessedTokenCount: Int,
+    discardedTargetTokens: Int,
+    state: inout MTPDrafterState
+) -> Bool {
+    let trim = discardedTargetTokens + 1
+    guard state.proposalAppended == 0,
+        targetProcessedTokenCount > 0,
+        state.nextPosition == targetProcessedTokenCount + discardedTargetTokens,
+        state.nextPosition >= trim,
+        trimPromptCache(state.cache, numTokens: trim) == trim
+    else { return false }
+
+    state.nextPosition -= trim
+    state.seedToken = nil
+    state.seedHidden = nil
+    return state.nextPosition == targetProcessedTokenCount - 1
+        && state.cache.allSatisfy { $0.offset == state.nextPosition }
+}
+
+/// Iterator-owned MTP continuation carried atomically with a ChatSession's
+/// target cache, target model state, and transcript.
+///
+/// `targetProcessedTokenCount` is only an alignment witness. The authoritative
+/// position remains `KVCacheStorage.processedTokenCount`.
+package struct MTPDrafterContinuation {
+    package var state: MTPDrafterState
+    package let targetBoundaryHidden: MLXArray
+    package let targetProcessedTokenCount: Int
+
+    package init(
+        state: consuming MTPDrafterState,
+        targetBoundaryHidden: MLXArray,
+        targetProcessedTokenCount: Int
+    ) {
+        self.state = consume state
+        self.targetBoundaryHidden = targetBoundaryHidden
+        self.targetProcessedTokenCount = targetProcessedTokenCount
+    }
 }
 
 extension StatefulMTPDrafterModel {
@@ -301,6 +484,13 @@ public let mtpPositionDeltasKey =
 /// reads as `false` (no emit), so non-MTP callers are unaffected.
 public let mtpEmitFlagKey = LMOutput.Key<Bool>("mtp.emitDrafterState")
 
+/// Decoder-layer outputs the target should concatenate into
+/// ``mtpLastHiddenStatesKey`` while emitting drafter state.
+///
+/// This is used by DFlash/DSpark-style drafters. An absent value preserves
+/// the target's ordinary MTP hidden-state behavior.
+public let mtpTargetLayerIdsKey = LMOutput.Key<[Int]>("mtp.targetLayerIds")
+
 /// Requests a recurrent-cache checkpoint after this many verification input
 /// tokens. Hybrid Qwen models use `1` for MTP-1 so a rejected draft restores
 /// state after the always-committed bonus token without replaying the model.
@@ -343,8 +533,8 @@ public protocol MTPStatsCollecting {
     /// Total tokens accepted by the target across all speculation rounds.
     var acceptedDraftTokens: Int { get }
 
-    /// nil if the iterator stayed in speculative mode for the full stream;
-    /// non-nil if sticky-passthrough engaged, with the reason string captured
-    /// at the moment of engagement.
+    /// Nil when speculation completed with a resumable boundary. Non-nil if
+    /// sticky passthrough engaged or a stateful continuation had to be
+    /// discarded, with the first failure reason captured by the iterator.
     var passthroughReason: String? { get }
 }

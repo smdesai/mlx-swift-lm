@@ -25,41 +25,6 @@ private func applySoftcap(_ logits: MLXArray, cap: Float) -> MLXArray {
     return scale * tanh(logits / scale)
 }
 
-private final class NanoChatRoPE: Module, OffsetLayer, ArrayOffsetLayer {
-    let dimensions: Int
-    private let freqs: MLXArray
-
-    init(dimensions: Int, freqs: MLXArray) {
-        self.dimensions = dimensions
-        self.freqs = freqs
-        super.init()
-    }
-
-    func callAsFunction(_ x: MLXArray, offset: Int) -> MLXArray {
-        MLXFast.RoPE(
-            x,
-            dimensions: dimensions,
-            traditional: false,
-            base: nil,
-            scale: 1.0,
-            offset: offset,
-            freqs: freqs
-        )
-    }
-
-    func callAsFunction(_ x: MLXArray, offset: MLXArray) -> MLXArray {
-        MLXFast.RoPE(
-            x,
-            dimensions: dimensions,
-            traditional: false,
-            base: nil,
-            scale: 1.0,
-            offset: offset,
-            freqs: freqs
-        )
-    }
-}
-
 // MARK: - Attention
 
 final class NanoChatAttention: Module {
@@ -74,7 +39,7 @@ final class NanoChatAttention: Module {
     @ModuleInfo(key: "c_v") var wv: Linear
     @ModuleInfo(key: "c_proj") var wo: Linear
 
-    let rope: RoPELayer
+    private let _ropeFreqs: MLXArray
 
     init(_ config: NanoChatConfiguration) {
         self.config = config
@@ -93,8 +58,7 @@ final class NanoChatAttention: Module {
         let halfDim = headDim / 2
         let freqIndices = MLXArray(Array(0 ..< halfDim)).asType(.float32)
         let freqScale = Float(log(Double(config.ropeTheta)) / Double(halfDim))
-        let ropeFreqs = -MLX.exp(freqIndices * freqScale)
-        self.rope = NanoChatRoPE(dimensions: headDim, freqs: ropeFreqs)
+        self._ropeFreqs = -MLX.exp(freqIndices * freqScale)
     }
 
     func callAsFunction(
@@ -112,9 +76,19 @@ final class NanoChatAttention: Module {
         keys = keys.reshaped(batchSize, sequenceLength, numKVHeads, -1).transposed(0, 2, 1, 3)
         values = values.reshaped(batchSize, sequenceLength, numKVHeads, -1).transposed(0, 2, 1, 3)
 
-        let offset = cache?.ropeOffset
-        queries = applyRotaryPosition(rope, to: queries, offset: offset)
-        keys = applyRotaryPosition(rope, to: keys, offset: offset)
+        let offset: MLXArray =
+            if let batchCache = cache as? BatchPositionedKVCache {
+                batchCache.batchOffset
+            } else {
+                MLXArray(Int32(cache?.offset ?? 0))
+            }
+        let freqs = _ropeFreqs
+        queries = MLXFast.RoPE(
+            queries, dimensions: headDim, traditional: false, base: nil,
+            scale: 1.0, offset: offset, freqs: freqs)
+        keys = MLXFast.RoPE(
+            keys, dimensions: headDim, traditional: false, base: nil,
+            scale: 1.0, offset: offset, freqs: freqs)
 
         queries = functionalRMSNorm(queries, eps: config.rmsNormEps)
         keys = functionalRMSNorm(keys, eps: config.rmsNormEps)
@@ -219,6 +193,7 @@ public final class NanoChatModelInner: Module {
 public final class NanoChatModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+    public var kvCacheStart: KVCacheStart { .deferred }
     public let modelType: String
 
     let config: NanoChatConfiguration
