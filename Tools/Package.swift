@@ -9,7 +9,7 @@ let package = Package(
     ],
     dependencies: [
         .package(path: ".."),
-        .package(url: "https://github.com/smdesai/mlx-swift", branch: "ambient-agent"),
+        .package(url: "https://github.com/smdesai/mlx-swift", branch: "main"),
         .package(
             url: "https://github.com/apple/swift-argument-parser",
             from: "1.3.0"
